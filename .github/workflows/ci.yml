@@ -7,9 +7,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        os: [ubuntu-24.04, windows-latest]
         python: ['3.11', '3.12']
+        include:
+          # One macOS job only: hosted macOS runners are scarce, and a job that
+          # finds no free runner is cancelled and fails the whole run.
+          - os: macos-latest
+            python: '3.12'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     env:
       QT_QPA_PLATFORM: offscreen
       MPLBACKEND: Agg

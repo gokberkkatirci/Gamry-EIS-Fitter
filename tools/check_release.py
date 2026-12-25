@@ -52,6 +52,8 @@ def inspect_source(root):
             continue
         if path.is_symlink():
             raise ValueError(f"Symlinks are not release inputs: {relative}")
+        if path.name == ".DS_Store":  # written by macOS Finder, ignored by Git
+            continue
         if path.is_file():
             if not allowed(relative.as_posix()):
                 raise ValueError(f"Unexpected release file: {relative}")

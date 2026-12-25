@@ -100,6 +100,6 @@ KK residual checks and DRT features are analysis aids. Review measurement condit
 
 ## Status and license
 
-Version **0.2.0** corrects the DRT results of 0.1.0; see the [changelog](CHANGELOG.md). Python 3.11–3.12 on Linux, Windows, and macOS are the CI targets. Local verification was performed on macOS with Python 3.11; the GitHub Actions matrix must run before broader platform compatibility is claimed.
+Version **0.2.0** corrects the DRT results of 0.1.0; see the [changelog](CHANGELOG.md). GitHub Actions tests it with Python 3.11 and 3.12 on Linux and Windows and with Python 3.12 on macOS. Python 3.11 on macOS was tested locally.
 
 Released under [GPL-3.0-only](LICENSE). Dependencies retain their own licenses; see [third-party notices](THIRD_PARTY_NOTICES.md). This project is not affiliated with or endorsed by Gamry Instruments.
