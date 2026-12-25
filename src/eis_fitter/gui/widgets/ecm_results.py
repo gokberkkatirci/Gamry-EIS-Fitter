@@ -12,7 +12,7 @@ class ECMResultsTab(QWidget):
         super().__init__(parent)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(2, 2, 2, 2)
-        self.canvas_widget = EmbeddedCanvas(figsize=(19, 12), dpi=100, scrollable=True)
+        self.canvas_widget = EmbeddedCanvas(figsize=(15, 12), dpi=100, scrollable=True)
         layout.addWidget(self.canvas_widget)
 
     def update_plot(self, freq, zreal, zimag, Z_fit, Z_base, voigt_list,

@@ -3,7 +3,7 @@ Frequency Selection tab — interactive click-based frequency range selection.
 Reimplements select_frequency_range() for embedded canvas.
 """
 import numpy as np
-from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+from PyQt5.QtWidgets import (QCheckBox, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                               QPushButton, QStyle)
 from PyQt5.QtCore import pyqtSignal, Qt
 from PyQt5.QtGui import QFont
@@ -15,6 +15,7 @@ class FrequencySelectionTab(QWidget):
     """Tab 2: interactive frequency range selection on Nyquist plot."""
 
     selection_complete = pyqtSignal(object)  # emits boolean mask
+    inductive_toggled = pyqtSignal(bool)
 
     # States
     IDLE = 0
@@ -66,6 +67,13 @@ class FrequencySelectionTab(QWidget):
         self.btn_use_all.clicked.connect(self._use_all)
         self.btn_use_all.setEnabled(False)
         btn_row.addWidget(self.btn_use_all)
+
+        self.inductive_check = QCheckBox("Keep inductive points")
+        self.inductive_check.setToolTip(
+            "Fit the high-frequency points above the real axis as well.\n"
+            "Use this when the inductance or Rs matters.")
+        self.inductive_check.toggled.connect(self.inductive_toggled)
+        btn_row.addWidget(self.inductive_check)
 
         self.btn_accept = QPushButton("Accept Selection")
         self.btn_accept.setProperty("cssClass", "success")

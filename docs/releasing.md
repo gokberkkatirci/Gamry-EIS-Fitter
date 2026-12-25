@@ -40,4 +40,4 @@ git diff --cached --stat
 git commit -m "Initial EIS Fitter source release"
 ```
 
-Inspect the staged content before committing. Add the remote URL supplied by GitHub and push `main` when ready. Set the About text and topics above. Wait for CI, then create a `v0.1.0` release with the changelog and verified source artifacts. No executable installers are provided in this version.
+Inspect the staged content before committing. Add the remote URL supplied by GitHub and push `main` when ready. Set the About text and topics above. Wait for CI, then create a `v0.2.0` release with the changelog and verified source artifacts. No executable installers are provided in this version.

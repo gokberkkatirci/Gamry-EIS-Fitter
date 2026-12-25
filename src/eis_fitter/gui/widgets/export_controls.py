@@ -1,9 +1,8 @@
 """
 Export controls panel for the left sidebar.
 """
-import os
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QPushButton, QGroupBox,
-                              QMessageBox, QStyle)
+                              QStyle)
 from PyQt5.QtCore import pyqtSignal
 
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eis-fitter"
-version = "0.1.0"
+version = "0.2.0"
 description = "GUI and interactive terminal fitting for Gamry EIS files"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
@@ -14,9 +14,6 @@ dependencies = [
     "numpy>=1.24,<3",
     "scipy>=1.10,<2",
     "matplotlib>=3.7,<4",
-    # Keep the Windows solver stack below 1.9 pending validation with Qt.
-    "cvxpy>=1.4,<1.9; sys_platform == 'win32'",
-    "cvxpy>=1.4,<2; sys_platform != 'win32'",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -26,7 +23,8 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-gui = ["PyQt5>=5.15,<6"]
+# PyQt5 5.15.12 can crash at startup on macOS: its built-in qt.conf is unreadable.
+gui = ["PyQt5>=5.15,<6,!=5.15.12"]
 dev = ["pytest>=8,<10", "build>=1,<2", "wheel", "ruff>=0.11,<1"]
 
 [project.scripts]
@@ -44,4 +42,4 @@ include-package-data = false
 testpaths = ["tests"]
 
 [tool.ruff.lint]
-select = ["F821", "F822", "F823", "E9"]
+select = ["F", "E9"]

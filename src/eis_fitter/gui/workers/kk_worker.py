@@ -14,18 +14,15 @@ class KKWorker(QThread):
         self.zreal = zreal
         self.zimag = zimag
 
-    def cleanup(self):
-        """Release heavy data references so memory can be freed."""
-        self.freq = None
-        self.zreal = None
-        self.zimag = None
-
     def run(self):
         try:
             engine = get_engine()
-            with PrintCapture(lambda t: self.progress.emit(t)):
+            with PrintCapture(self.progress.emit):
                 kk_result = engine.kramers_kronig_test(
-                    self.freq, self.zreal, self.zimag)
+                    self.freq, self.zreal, self.zimag,
+                    cancel=self.isInterruptionRequested)
             self.result_ready.emit(kk_result)
+        except get_engine().FitCancelled:
+            pass
         except Exception as e:
             self.error_occurred.emit(str(e))

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0
+
+- **Corrected DRT:** `gamma` and `R_pol` were about 1.9 times too high in tests. Recalculate values from 0.1.0. Modified GCV and the L-curve corner were also wrong.
+- DRT solves the distribution, R∞ and L together; automatic inductance setting; resistance per peak.
+- Circuit fits take well under a second and report standard errors and undetermined parameters.
+- BIC and the KK check use residuals relative to |Z|.
+- Aborted measurements, decimal commas and ascending sweeps are read correctly; inductive points can be kept.
+- GUI: Stop no longer kills a running thread, a new range clears older results, result plots fit the window, dark circuit diagram is readable.
+- Exports continue the numbering instead of overwriting files from earlier sessions.
+- CVXPY is no longer needed. PyQt5 5.15.12 is excluded because it can crash at startup on macOS.
+
 ## 0.1.0
 
 - Use a CVXPY <1.9 solver stack on Windows while validating newer native dependencies.

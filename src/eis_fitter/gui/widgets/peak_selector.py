@@ -5,7 +5,7 @@ Reimplements select_semicircle_peaks() and select_bode_phase_peaks().
 import numpy as np
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                               QPushButton, QRadioButton, QButtonGroup, QStyle)
-from PyQt5.QtCore import pyqtSignal, Qt
+from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtGui import QFont
 from eis_fitter.gui.plotting.canvas import EmbeddedCanvas
 from eis_fitter.gui.theme import ThemeManager
@@ -119,6 +119,13 @@ class PeakSelectionTab(QWidget):
             self.canvas_widget.canvas.mpl_disconnect(self._cid)
         self._cid = self.canvas_widget.canvas.mpl_connect(
             'button_press_event', self._on_click)
+
+    def reset(self):
+        """Forget the data and peaks of an earlier selection."""
+        self._freq = None
+        self._ax = None
+        self._clear_peaks()
+        self.canvas_widget.clear()
 
     def _on_mode_changed(self, btn):
         self._mode = 'nyquist' if self.btn_group.checkedId() == 0 else 'bode'

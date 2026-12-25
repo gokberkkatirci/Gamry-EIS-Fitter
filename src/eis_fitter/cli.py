@@ -1,7 +1,6 @@
 """Command-line entry points; dependencies are installed explicitly by pip."""
 
 import argparse
-import multiprocessing
 from pathlib import Path
 import sys
 
@@ -19,6 +18,8 @@ def main(argv=None):
     parser.add_argument("--output-dir", type=Path,
                         default=Path.cwd() / "EIS_Fit_Results",
                         help="results directory (default: ./EIS_Fit_Results)")
+    parser.add_argument("--keep-inductive", action="store_true",
+                        help="also fit the points with inductive behavior")
     args = parser.parse_args(argv)
     if not args.data_dir.is_dir():
         parser.error("--data-dir must be an existing directory")
@@ -27,9 +28,9 @@ def main(argv=None):
     if not engine.find_all_dta_files(args.data_dir):
         print("No .DTA files found in the selected directory tree.", file=sys.stderr)
         return 1
-    multiprocessing.freeze_support()
     try:
-        return engine.main(str(args.data_dir.resolve()), str(args.output_dir.resolve())) or 0
+        return engine.main(str(args.data_dir.resolve()), str(args.output_dir.resolve()),
+                           keep_inductive=args.keep_inductive) or 0
     except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -51,6 +52,5 @@ def gui_main(argv=None):
                   file=sys.stderr)
             return 1
         raise
-    multiprocessing.freeze_support()
     run()
     return 0

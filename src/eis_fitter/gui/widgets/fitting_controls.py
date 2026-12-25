@@ -61,6 +61,8 @@ class FittingControlsPanel(QWidget):
         self.restarts_spin = QSpinBox()
         self.restarts_spin.setRange(1, 20)
         self.restarts_spin.setValue(5)
+        self.restarts_spin.setToolTip(
+            "Four of the best candidates are refined per restart")
         r1.addWidget(self.restarts_spin)
         grp_layout.addLayout(r1)
 
@@ -70,6 +72,7 @@ class FittingControlsPanel(QWidget):
         self.maxiter_spin.setRange(50, 2000)
         self.maxiter_spin.setValue(400)
         self.maxiter_spin.setSingleStep(50)
+        self.maxiter_spin.setToolTip("Evaluations allowed for each refinement")
         r2.addWidget(self.maxiter_spin)
         grp_layout.addLayout(r2)
 
@@ -78,6 +81,7 @@ class FittingControlsPanel(QWidget):
         self.popsize_spin = QSpinBox()
         self.popsize_spin.setRange(10, 100)
         self.popsize_spin.setValue(25)
+        self.popsize_spin.setToolTip("More candidates are screened at the start")
         r3.addWidget(self.popsize_spin)
         grp_layout.addLayout(r3)
 

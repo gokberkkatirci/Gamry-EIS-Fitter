@@ -11,97 +11,44 @@ class FitWorker(QThread):
     def __init__(self, freq, zreal, zimag, method, n_voigt=2,
                  peaks=None, maxiter=400, popsize=25, n_restarts=5):
         super().__init__()
-        self.freq = freq
-        self.zreal = zreal
-        self.zimag = zimag
+        self.data = (freq, zreal, zimag)
         self.method = method  # 'fixed', 'bic', 'r2', 'manual'
         self.n_voigt = n_voigt
         self.peaks = peaks
-        self.maxiter = maxiter
-        self.popsize = popsize
-        self.n_restarts = n_restarts
+        self.solver = {'maxiter': maxiter, 'popsize': popsize,
+                       'n_restarts': n_restarts}
 
-    def cleanup(self):
-        """Release heavy data references so memory can be freed."""
-        self.freq = None
-        self.zreal = None
-        self.zimag = None
-        self.peaks = None
+    def _fit(self, engine):
+        """Return the fit as a dictionary, whichever method was chosen."""
+        stop = self.isInterruptionRequested
+        if self.method in ('bic', 'r2'):
+            scan = (engine.auto_scan_voigt if self.method == 'bic'
+                    else engine.auto_best_r2)
+            n_voigt, best, _ = scan(*self.data, cancel=stop)
+            label = (f'bic(chose {n_voigt})' if self.method == 'bic'
+                     else f'auto(best-R^2, chose {n_voigt})')
+            return {**best, 'n_voigt': n_voigt, 'method_label': label}
+
+        if self.method == 'manual':
+            n_voigt = len(self.peaks)
+            label = f'manual-peaks(N={n_voigt})'
+            fit = engine.manual_fit_eis(*self.data, self.peaks, cancel=stop,
+                                        **self.solver)
+        else:
+            n_voigt = self.n_voigt
+            label = f'fixed(N={n_voigt})'
+            fit = engine.fit_eis(*self.data, n_voigt, cancel=stop, **self.solver)
+        names = ('params', 'Z_fit', 'Z_base', 'voigt_list', 'metrics')
+        return {**dict(zip(names, fit)), 'n_voigt': n_voigt,
+                'method_label': label}
 
     def run(self):
+        engine = get_engine()
         try:
-            engine = get_engine()
-            result = {}
-
-            with PrintCapture(lambda t: self.progress.emit(t)):
-                if self.method == 'fixed':
-                    params, Z_fit, Z_base, voigt_list, metrics = engine.fit_eis(
-                        self.freq, self.zreal, self.zimag, self.n_voigt,
-                        maxiter=self.maxiter, popsize=self.popsize,
-                        n_restarts=self.n_restarts)
-                    result = {
-                        'params': params, 'Z_fit': Z_fit, 'Z_base': Z_base,
-                        'voigt_list': voigt_list, 'metrics': metrics,
-                        'n_voigt': self.n_voigt,
-                        'method_label': f'fixed(N={self.n_voigt})',
-                    }
-
-                elif self.method == 'bic':
-                    best_n, best_result, all_results = engine.auto_scan_voigt(
-                        self.freq, self.zreal, self.zimag,
-                        n_min=1, n_max=10)
-                    result = {
-                        'params': best_result['params'],
-                        'Z_fit': best_result['Z_fit'],
-                        'Z_base': best_result['Z_base'],
-                        'voigt_list': best_result['voigt_list'],
-                        'metrics': best_result['metrics'],
-                        'n_voigt': best_n,
-                        'method_label': f'bic(chose {best_n})',
-                    }
-
-                elif self.method == 'r2':
-                    best_n, best_result, all_results = engine.auto_best_r2(
-                        self.freq, self.zreal, self.zimag,
-                        n_min=1, n_max=10)
-                    result = {
-                        'params': best_result['params'],
-                        'Z_fit': best_result['Z_fit'],
-                        'Z_base': best_result['Z_base'],
-                        'voigt_list': best_result['voigt_list'],
-                        'metrics': best_result['metrics'],
-                        'n_voigt': best_n,
-                        'method_label': f'auto(best-R^2, chose {best_n})',
-                    }
-
-                elif self.method == 'manual':
-                    n_voigt = len(self.peaks)
-                    params, Z_fit, Z_base, voigt_list, metrics = \
-                        engine.manual_fit_eis(
-                            self.freq, self.zreal, self.zimag,
-                            self.peaks, n_voigt,
-                            maxiter=self.maxiter, popsize=self.popsize,
-                            n_restarts=self.n_restarts)
-                    result = {
-                        'params': params, 'Z_fit': Z_fit, 'Z_base': Z_base,
-                        'voigt_list': voigt_list, 'metrics': metrics,
-                        'n_voigt': n_voigt,
-                        'method_label': f'manual-peaks(N={n_voigt})',
-                    }
-
-                # Sort Voigt elements by time constant
-                n_v = result['n_voigt']
-                result['params'] = engine.sort_voigt_params(
-                    result['params'], n_v)
-                import numpy as np
-                omega = 2.0 * np.pi * self.freq
-                Z_fit, Z_base, voigt_list = engine.Z_model_components(
-                    omega, result['params'], n_v)
-                result['Z_fit'] = Z_fit
-                result['Z_base'] = Z_base
-                result['voigt_list'] = voigt_list
-
+            with PrintCapture(self.progress.emit):
+                result = self._fit(engine)
             self.result_ready.emit(result)
-
+        except engine.FitCancelled:
+            pass
         except Exception as e:
             self.error_occurred.emit(str(e))

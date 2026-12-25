@@ -4,7 +4,7 @@
 
 Use your own compatible Gamry EIS `.DTA` files. Choose a working folder and a writable results folder. The software searches recursively inside the selected working folder. It does not upload measurements.
 
-Start with a conventional descending-frequency export. Rows retain their original order; the capacitive-region heuristic examines the second half of the rows, assuming they represent lower frequencies. The code does not automatically correct an inverted imaginary-sign convention. See [methods](methods.md) before interpreting nonstandard inputs.
+Start with a conventional descending-frequency export. Rows retain their original order; the capacitive-region heuristic examines the lower half of the frequencies. The code does not automatically correct an inverted imaginary-sign convention. See [methods](methods.md) before interpreting nonstandard inputs.
 
 ## Desktop workflow
 
@@ -30,7 +30,7 @@ The interface supports light and dark themes. It remembers its own window geomet
 | R² Auto-Scan | Compare 1–10 branches and choose the highest R²; inspect the risk of overfitting |
 | Manual / Bode peaks | Select Nyquist peaks or Bode phase features to guide initial bounds |
 
-Increasing iterations, population size, restarts, or model size increases runtime. Automatic scans use their own solver budgets; the advanced controls apply to fixed-N and peak-guided fitting. The current restart allocation runs at least one restart of each of three strategies, even when fewer than three are requested.
+Increasing iterations, population size, restarts, or model size increases runtime. Automatic scans use their own solver budgets; the advanced controls apply to fixed-N and peak-guided fitting.
 
 ### DRT controls
 
@@ -62,7 +62,7 @@ The application also supports `python -m eis_fitter` with the same arguments. Th
 
 Exports include frequency and impedance columns, fitted values, residuals, parameter summaries, and analysis settings where applicable. CSV exports contain comment/metadata rows; inspect them before importing into another program. The text log appends analysis summaries and local input-file paths. Output filenames include the input basename. Review these user-generated files before sharing them.
 
-The GUI can export PNG plots; the terminal workflow saves its analysis figures. Where ECM and DRT results coexist, exports follow the most recently completed analysis. Export counters distinguish analyses within a session but restart on application relaunch. **Use a new output folder for each session to avoid replacing files with the same names.**
+The GUI can export PNG plots; the terminal workflow saves its analysis figures. Where ECM and DRT results coexist, exports follow the most recently completed analysis. Numbering continues after existing files, so earlier exports are kept.
 
 ## Troubleshooting
 

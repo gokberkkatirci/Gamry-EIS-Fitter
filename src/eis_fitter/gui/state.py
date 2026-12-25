@@ -1,7 +1,6 @@
 """
 Application state — single source of truth for all shared data.
 """
-import numpy as np
 
 
 class AppState:

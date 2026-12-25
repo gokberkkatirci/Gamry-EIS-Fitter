@@ -26,7 +26,8 @@ class EmbeddedCanvas(QWidget):
         layout.setSpacing(0)
         layout.addWidget(self.toolbar)
         if scrollable:
-            self.canvas.setMinimumSize(1600, 1100)
+            # Wide enough for two columns; taller panes scroll vertically only
+            self.canvas.setMinimumSize(960, 1000)
             scroll = QScrollArea()
             scroll.setWidget(self.canvas)
             scroll.setWidgetResizable(True)

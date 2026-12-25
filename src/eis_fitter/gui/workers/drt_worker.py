@@ -15,23 +15,14 @@ class DRTWorker(QThread):
         self.zimag = zimag
         self.settings = settings
 
-    def cleanup(self):
-        """Release heavy data references so memory can be freed."""
-        self.freq = None
-        self.zreal = None
-        self.zimag = None
-        self.settings = None
-
     def run(self):
         try:
             engine = get_engine()
-            with PrintCapture(lambda t: self.progress.emit(t)):
+            with PrintCapture(self.progress.emit):
                 drt_result = engine.compute_drt(
                     self.freq, self.zreal, self.zimag,
                     **self.settings,
                 )
-                drt_result['lambda_method'] = self.settings.get(
-                    'lambda_method', 'mGCV')
             self.result_ready.emit(drt_result)
         except Exception as e:
             self.error_occurred.emit(str(e))

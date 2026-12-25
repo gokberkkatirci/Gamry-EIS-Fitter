@@ -3,17 +3,15 @@ Main window — orchestrates all panels, tabs, workers, and state.
 """
 from eis_fitter import __version__
 
-import gc
 import os
-import numpy as np
 from PyQt5.QtWidgets import (QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
                               QTabWidget, QSplitter, QStatusBar, QProgressBar,
-                              QMessageBox, QMenuBar, QAction, QScrollArea,
-                              QFileDialog, QToolBar, QStyle, QLabel)
-from PyQt5.QtCore import Qt, QSettings, QTimer
+                              QMessageBox, QAction, QScrollArea,
+                              QToolBar, QStyle, QLabel)
+from PyQt5.QtCore import Qt, QSettings
 
 from eis_fitter.gui.state import AppState
-from eis_fitter.gui.engine_bridge import get_engine
+from eis_fitter.gui.engine_bridge import get_engine, PrintCapture
 from eis_fitter.gui.theme import ThemeManager
 
 from eis_fitter.gui.widgets.file_browser import FileBrowserPanel
@@ -41,11 +39,12 @@ class MainWindow(QMainWindow):
         self._kk_worker = None
         self._fit_worker = None
         self._drt_worker = None
-        self._settings = QSettings("EISFitter", "EISFitter-0.1")
-        self._pending_file = None  # debounce file selection
+        self._retired_workers = set()  # stopped, but still finishing
+        self._settings = QSettings("EISFitter", "EISFitter")
 
         self.setWindowTitle(f"EIS Fitter {__version__}")
-        self.setMinimumSize(1400, 900)
+        self.setMinimumSize(1000, 640)
+        self.resize(1400, 900)
 
         self._setup_menubar()
         self._setup_toolbar()
@@ -145,7 +144,7 @@ class MainWindow(QMainWindow):
 
         act_export = toolbar.addAction(
             style.standardIcon(QStyle.SP_DialogSaveButton), "Save All")
-        act_export.triggered.connect(self._export_all)
+        act_export.triggered.connect(lambda: self._export_all())
 
         toolbar.addSeparator()
 
@@ -299,6 +298,9 @@ class MainWindow(QMainWindow):
         self.freq_selector_tab.selection_complete.connect(
             self._on_freq_selected)
 
+        self.freq_selector_tab.inductive_toggled.connect(
+            self._on_inductive_toggled)
+
         # Fitting
         self.fitting_controls.run_fit.connect(self._on_run_fit)
         self.fitting_controls.stop_fit.connect(self._on_stop_fit)
@@ -313,9 +315,12 @@ class MainWindow(QMainWindow):
             self._on_peaks_accepted)
 
         # Export
-        self.export_controls.export_csv.connect(self._export_csv)
-        self.export_controls.export_txt.connect(self._export_txt)
-        self.export_controls.export_png.connect(self._export_png)
+        self.export_controls.export_csv.connect(
+            lambda: self._export(('csv',)))
+        self.export_controls.export_txt.connect(
+            lambda: self._export(('txt',)))
+        self.export_controls.export_png.connect(
+            lambda: self._export(('png',)))
         self.export_controls.export_all.connect(self._export_all)
 
         # Auto-setup peak selector when tab is activated
@@ -326,39 +331,40 @@ class MainWindow(QMainWindow):
     # ----------------------------------------------------------------
 
     def _cleanup_worker(self, attr_name):
-        """Safely disconnect, wait for, and dispose of a worker thread.
+        """Detach a worker and let it end by itself.
 
-        This prevents old QThread objects (and their large numpy data)
-        from accumulating in memory after each fit/KK/DRT run.
+        A running thread is asked to stop and never killed: ending it by force
+        can leave locks and shared data in an undefined state.
         """
         worker = getattr(self, attr_name, None)
         if worker is None:
             return
-        # Disconnect all signals so old results don't fire into handlers
-        try:
-            worker.progress.disconnect()
-        except (TypeError, RuntimeError):
-            pass
-        try:
-            worker.result_ready.disconnect()
-        except (TypeError, RuntimeError):
-            pass
-        try:
-            worker.error_occurred.disconnect()
-        except (TypeError, RuntimeError):
-            pass
-        # Wait for the thread to finish (with timeout to avoid deadlock)
-        if worker.isRunning():
-            worker.quit()
-            worker.wait(3000)  # 3 s timeout
-            if worker.isRunning():
-                worker.terminate()
-                worker.wait(1000)
-        # Release the worker's heavy data arrays
-        worker.cleanup()
-        # Schedule Qt-side deletion
-        worker.deleteLater()
         setattr(self, attr_name, None)
+        for signal in (worker.progress, worker.result_ready,
+                       worker.error_occurred):
+            try:
+                signal.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+        self._retired_workers.add(worker)
+        worker.finished.connect(lambda: self._release_worker(worker))
+        worker.requestInterruption()
+        if worker.isFinished():
+            self._release_worker(worker)
+
+    def _release_worker(self, worker):
+        if worker in self._retired_workers:
+            self._retired_workers.discard(worker)
+            worker.wait()
+            worker.deleteLater()
+
+    def _stop_analyses(self):
+        """Stop everything that still works on older data."""
+        for name in ('_kk_worker', '_fit_worker', '_drt_worker'):
+            self._cleanup_worker(name)
+        self.fitting_controls.set_running(False)
+        self.drt_controls.set_running(False)
+        self._show_progress(False)
 
     # ----------------------------------------------------------------
     # File Loading
@@ -371,10 +377,7 @@ class MainWindow(QMainWindow):
         self._settings.setValue("last_save_dir", path)
 
     def _on_file_selected(self, filepath):
-        # Stop any running workers before loading a new file
-        self._cleanup_worker('_kk_worker')
-        self._cleanup_worker('_fit_worker')
-        self._cleanup_worker('_drt_worker')
+        self._stop_analyses()
 
         try:
             engine = get_engine()
@@ -386,47 +389,62 @@ class MainWindow(QMainWindow):
             self.log_viewer.append_info(f"Loading: {filepath}")
 
             # Read data
-            from eis_fitter.gui.engine_bridge import PrintCapture
-            with PrintCapture(lambda t: self.log_viewer.append(t)):
+            with PrintCapture(self.log_viewer.append):
                 freq, zreal, zimag = engine.read_dta_file(filepath)
 
             self.state.freq_raw = freq
             self.state.zreal_raw = zreal
             self.state.zimag_raw = zimag
 
-            # Filter inductive region
-            with PrintCapture(lambda t: self.log_viewer.append(t)):
-                freq_f, zreal_f, zimag_f, sign_conv = \
-                    engine.filter_capacitive_region(freq, zreal, zimag)
-
-            self.state.freq_filtered = freq_f
-            self.state.zreal_filtered = zreal_f
-            self.state.zimag_filtered = zimag_f
-            self.state.sign_conv = sign_conv
-
-            # Update UI
-            self.file_browser.update_data_info(
-                freq_f, zreal_f, zimag_f, sign_conv)
-            self.data_preview_tab.update_plots(
-                freq_f, zreal_f, zimag_f, sign_conv)
-            self.freq_selector_tab.setup(
-                freq_f, zreal_f, zimag_f, sign_conv)
-
+            # Continue after earlier exports so that none is overwritten
+            self.state.fit_count = engine.next_result_index(
+                self.state.save_dir, self.state.base_name) - 1
+            self._show_filtered_data()
             self.setWindowTitle(
                 f"EIS Fitter - {os.path.basename(filepath)}")
             self.tabs.setCurrentWidget(self.data_preview_tab)
             self.status_bar.showMessage(
                 f"Loaded: {os.path.basename(filepath)} "
-                f"({len(freq_f)} points)")
-            self.export_controls.set_enabled(False)
+                f"({len(self.state.freq_filtered)} points)")
 
         except Exception as e:
             QMessageBox.critical(self, "Error Loading File", str(e))
             self.log_viewer.append(f"ERROR: {e}")
 
+    def _show_filtered_data(self):
+        """Filter the loaded data and start a new frequency selection."""
+        s = self.state
+        with PrintCapture(self.log_viewer.append):
+            s.freq_filtered, s.zreal_filtered, s.zimag_filtered, s.sign_conv = \
+                get_engine().filter_capacitive_region(
+                    s.freq_raw, s.zreal_raw, s.zimag_raw,
+                    keep_inductive=self.freq_selector_tab
+                    .inductive_check.isChecked())
+        s.freq_sel = s.zreal_sel = s.zimag_sel = s.sel_mask = None
+        data = (s.freq_filtered, s.zreal_filtered, s.zimag_filtered, s.sign_conv)
+        self.file_browser.update_data_info(*data)
+        self.data_preview_tab.update_plots(*data)
+        self.freq_selector_tab.setup(*data)
+        self.peak_selector_tab.reset()
+        self.export_controls.set_enabled(False)
+
     # ----------------------------------------------------------------
     # Frequency Selection
     # ----------------------------------------------------------------
+
+    def _on_inductive_toggled(self, checked):
+        if not self.state.has_raw_data():
+            return
+        self._stop_analyses()
+        self.state.clear_results()
+        try:
+            self._show_filtered_data()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Not Enough Points", str(exc))
+            return
+        self.status_bar.showMessage(
+            f"{len(self.state.freq_filtered)} points. "
+            "Select a frequency range again.")
 
     def _on_freq_selected(self, mask):
         s = self.state
@@ -438,12 +456,16 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid Frequency Selection", str(exc))
             return
+        # Older results belong to the older selection
+        self._stop_analyses()
+        s.clear_results()
+        self.peak_selector_tab.reset()
+        self.export_controls.set_enabled(False)
         s.freq_sel = s.freq_filtered[mask]
         s.zreal_sel = s.zreal_filtered[mask]
         s.zimag_sel = s.zimag_filtered[mask]
         s.sel_mask = mask
 
-        engine = get_engine()
         n = len(s.freq_sel)
         self.log_viewer.append_info(
             f"Selected {n} points: "
@@ -476,7 +498,8 @@ class MainWindow(QMainWindow):
         status = "PASS" if result['passed'] else "FAIL"
         self.log_viewer.append(
             f"KK Validation: {status} "
-            f"(M={result['n_rc']}, res={result['mean_res_pct']:.4f}%)")
+            f"(M={result['n_rc']}, mean {result['mean_res_pct']:.3f} %, "
+            f"max {result['max_res_pct']:.3f} %)")
         self.status_bar.showMessage(f"KK Validation: {status}")
 
         # Clean up worker to free memory
@@ -555,9 +578,10 @@ class MainWindow(QMainWindow):
         self.log_viewer.append(
             f"Fit complete: {s.method_label}")
         self.log_viewer.append(
-            engine.format_params(s.fit_params, s.n_voigt))
+            engine.format_params(s.fit_params, s.n_voigt, s.fit_metrics))
         self.log_viewer.append(
-            f"  RMSE = {s.fit_metrics['rmse']:.6f} Ohm, "
+            f"  RMSE = {s.fit_metrics['rmse']:.4e} Ohm "
+            f"({s.fit_metrics['rel_rmse_pct']:.3f} % of |Z|), "
             f"R^2 = {s.fit_metrics['r2']:.6f}")
 
         # Update plot
@@ -648,7 +672,6 @@ class MainWindow(QMainWindow):
         self._show_progress(True, 0, 0)
         self.log_viewer.append_info("Starting DRT analysis...")
 
-        engine = get_engine()
         s = self.state
 
         # For combined/imaginary, use full spectrum within selected range
@@ -682,8 +705,8 @@ class MainWindow(QMainWindow):
 
         self.state.drt_result = result
         self.log_viewer.append(
-            f"DRT complete: R_inf={result['R_inf']:.6f}, "
-            f"R_pol={result['R_pol']:.6f}, "
+            f"DRT complete: R_inf={result['R_inf']:.4e} Ohm, "
+            f"R_pol={result['R_pol']:.4e} Ohm, "
             f"lambda={result['lambda_used']:.4e}")
 
         # Update plot
@@ -725,144 +748,58 @@ class MainWindow(QMainWindow):
     # Export
     # ----------------------------------------------------------------
 
-    def _ensure_save_dir(self):
-        os.makedirs(self.state.save_dir, exist_ok=True)
-
-    def _export_csv(self):
+    def _write_results(self, kinds):
+        """Write the latest analysis; return the paths, or none without results."""
         s = self.state
-        try:
-            self._ensure_save_dir()
-            engine = get_engine()
-            s.fit_count += 1
+        engine = get_engine()
+        is_drt = s.active_analysis == "drt"
+        if not (s.has_drt_results() if is_drt else s.has_fit_results()):
+            return []
+        os.makedirs(s.save_dir, exist_ok=True)
+        s.fit_count += 1
+        if is_drt:
+            names = {'csv': 'DRT_data', 'txt': 'DRT_results', 'png': 'DRT'}
+            data = (s.freq_drt, s.zreal_drt, s.zimag_drt)
+            writers = {
+                'csv': lambda path: engine.export_drt_csv(
+                    path, *data, s.drt_result),
+                'txt': lambda path: engine.save_drt_results_txt(
+                    path, s.chosen_file, s.freq_drt, s.drt_result),
+                'png': self.drt_results_tab.canvas_widget.save_figure,
+            }
+        else:
+            names = {'csv': 'data', 'txt': 'results', 'png': 'fit'}
+            data = (s.freq_sel, s.zreal_sel, s.zimag_sel)
+            fit = (s.fit_params, s.n_voigt, s.fit_metrics, s.kk_result)
+            writers = {
+                'csv': lambda path: engine.export_csv(
+                    path, *data, s.fit_Z, *fit),
+                'txt': lambda path: engine.save_results_txt(
+                    path, s.chosen_file, s.freq_sel, *fit),
+                'png': self.ecm_results_tab.canvas_widget.save_figure,
+            }
+        paths = []
+        for kind in kinds:
+            path = os.path.join(
+                s.save_dir, f"{s.base_name}_{names[kind]}_{s.fit_count}.{kind}")
+            writers[kind](path)
+            paths.append(path)
+        return paths
 
-            if s.has_fit_results() and s.active_analysis != "drt":
-                path = os.path.join(
-                    s.save_dir,
-                    f"{s.base_name}_data_{s.fit_count}.csv")
-                engine.export_csv(
-                    path, s.freq_sel, s.zreal_sel, s.zimag_sel,
-                    s.fit_Z, s.fit_params, s.n_voigt,
-                    s.fit_metrics, s.kk_result)
-                self.log_viewer.append(f"CSV exported: {path}")
-            elif s.has_drt_results():
-                path = os.path.join(
-                    s.save_dir,
-                    f"{s.base_name}_DRT_data_{s.fit_count}.csv")
-                engine.export_drt_csv(
-                    path, s.freq_drt, s.zreal_drt, s.zimag_drt,
-                    s.drt_result)
-                self.log_viewer.append(f"DRT CSV exported: {path}")
-            else:
-                QMessageBox.warning(self, "No Results",
-                                    "Run a fit or DRT analysis first.")
+    def _export(self, kinds):
+        try:
+            paths = self._write_results(kinds)
         except Exception as e:
             QMessageBox.critical(self, "Export Error", str(e))
-
-    def _export_txt(self):
-        s = self.state
-        try:
-            self._ensure_save_dir()
-            engine = get_engine()
-            s.fit_count += 1
-
-            if s.has_fit_results() and s.active_analysis != "drt":
-                path = os.path.join(
-                    s.save_dir,
-                    f"{s.base_name}_results_{s.fit_count}.txt")
-                engine.save_results_txt(
-                    path, s.chosen_file, s.freq_sel,
-                    s.fit_params, s.n_voigt, s.fit_metrics, s.kk_result)
-                self.log_viewer.append(f"TXT saved: {path}")
-            elif s.has_drt_results():
-                path = os.path.join(
-                    s.save_dir,
-                    f"{s.base_name}_DRT_results_{s.fit_count}.txt")
-                engine.save_drt_results_txt(
-                    path, s.chosen_file, s.freq_drt, s.drt_result)
-                self.log_viewer.append(f"DRT TXT saved: {path}")
-            else:
-                QMessageBox.warning(self, "No Results",
-                                    "Run a fit or DRT analysis first.")
-        except Exception as e:
-            QMessageBox.critical(self, "Export Error", str(e))
-
-    def _export_png(self):
-        s = self.state
-        try:
-            self._ensure_save_dir()
-            s.fit_count += 1
-
-            if s.has_fit_results() and s.active_analysis != "drt":
-                path = os.path.join(
-                    s.save_dir,
-                    f"{s.base_name}_fit_{s.fit_count}.png")
-                self.ecm_results_tab.canvas_widget.save_figure(path)
-                self.log_viewer.append(f"Plot saved: {path}")
-            elif s.has_drt_results():
-                path = os.path.join(
-                    s.save_dir,
-                    f"{s.base_name}_DRT_{s.fit_count}.png")
-                self.drt_results_tab.canvas_widget.save_figure(path)
-                self.log_viewer.append(f"DRT plot saved: {path}")
-            else:
-                QMessageBox.warning(self, "No Results",
-                                    "Run a fit or DRT analysis first.")
-        except Exception as e:
-            QMessageBox.critical(self, "Export Error", str(e))
+            return
+        if not paths:
+            QMessageBox.warning(self, "No Results",
+                                "Run a fit or DRT analysis first.")
+        for path in paths:
+            self.log_viewer.append(f"Saved: {path}")
 
     def _export_all(self):
-        """Export CSV, TXT, and PNG using a single fit_count increment."""
-        s = self.state
-        s.fit_count += 1
-        count = s.fit_count
-        try:
-            self._ensure_save_dir()
-            engine = get_engine()
-
-            if s.has_fit_results() and s.active_analysis != "drt":
-                csv_path = os.path.join(
-                    s.save_dir, f"{s.base_name}_data_{count}.csv")
-                engine.export_csv(
-                    csv_path, s.freq_sel, s.zreal_sel, s.zimag_sel,
-                    s.fit_Z, s.fit_params, s.n_voigt,
-                    s.fit_metrics, s.kk_result)
-                self.log_viewer.append(f"CSV exported: {csv_path}")
-
-                txt_path = os.path.join(
-                    s.save_dir, f"{s.base_name}_results_{count}.txt")
-                engine.save_results_txt(
-                    txt_path, s.chosen_file, s.freq_sel,
-                    s.fit_params, s.n_voigt, s.fit_metrics, s.kk_result)
-                self.log_viewer.append(f"TXT saved: {txt_path}")
-
-                png_path = os.path.join(
-                    s.save_dir, f"{s.base_name}_fit_{count}.png")
-                self.ecm_results_tab.canvas_widget.save_figure(png_path)
-                self.log_viewer.append(f"Plot saved: {png_path}")
-
-            elif s.has_drt_results():
-                csv_path = os.path.join(
-                    s.save_dir, f"{s.base_name}_DRT_data_{count}.csv")
-                engine.export_drt_csv(
-                    csv_path, s.freq_drt, s.zreal_drt, s.zimag_drt,
-                    s.drt_result)
-                self.log_viewer.append(f"DRT CSV exported: {csv_path}")
-
-                txt_path = os.path.join(
-                    s.save_dir, f"{s.base_name}_DRT_results_{count}.txt")
-                engine.save_drt_results_txt(
-                    txt_path, s.chosen_file, s.freq_drt, s.drt_result)
-                self.log_viewer.append(f"DRT TXT saved: {txt_path}")
-
-                png_path = os.path.join(
-                    s.save_dir, f"{s.base_name}_DRT_{count}.png")
-                self.drt_results_tab.canvas_widget.save_figure(png_path)
-                self.log_viewer.append(f"DRT plot saved: {png_path}")
-            else:
-                QMessageBox.warning(self, "No Results",
-                                    "Run a fit or DRT analysis first.")
-        except Exception as e:
-            QMessageBox.critical(self, "Export Error", str(e))
+        self._export(('csv', 'txt', 'png'))
 
     # ----------------------------------------------------------------
     # Tab auto-setup
@@ -883,63 +820,11 @@ class MainWindow(QMainWindow):
     # ----------------------------------------------------------------
 
     def _auto_save(self):
-        """Automatically save CSV, TXT, and PNG to save directory."""
-        s = self.state
+        """Save CSV, TXT, and PNG of a new result to the save directory."""
         try:
-            self._ensure_save_dir()
-            engine = get_engine()
-            s.fit_count += 1
-
-            if s.has_fit_results() and s.active_analysis != "drt":
-                csv_path = os.path.join(
-                    s.save_dir,
-                    f"{s.base_name}_data_{s.fit_count}.csv")
-                engine.export_csv(
-                    csv_path, s.freq_sel, s.zreal_sel, s.zimag_sel,
-                    s.fit_Z, s.fit_params, s.n_voigt,
-                    s.fit_metrics, s.kk_result)
-
-                txt_path = os.path.join(
-                    s.save_dir,
-                    f"{s.base_name}_results_{s.fit_count}.txt")
-                engine.save_results_txt(
-                    txt_path, s.chosen_file, s.freq_sel,
-                    s.fit_params, s.n_voigt, s.fit_metrics, s.kk_result)
-
-                png_path = os.path.join(
-                    s.save_dir,
-                    f"{s.base_name}_fit_{s.fit_count}.png")
-                self.ecm_results_tab.canvas_widget.save_figure(png_path)
-
-                self.log_viewer.append(
-                    f"Auto-saved: {os.path.basename(csv_path)}, "
-                    f"{os.path.basename(txt_path)}, "
-                    f"{os.path.basename(png_path)}")
-
-            elif s.has_drt_results():
-                csv_path = os.path.join(
-                    s.save_dir,
-                    f"{s.base_name}_DRT_data_{s.fit_count}.csv")
-                engine.export_drt_csv(
-                    csv_path, s.freq_drt, s.zreal_drt, s.zimag_drt,
-                    s.drt_result)
-
-                txt_path = os.path.join(
-                    s.save_dir,
-                    f"{s.base_name}_DRT_results_{s.fit_count}.txt")
-                engine.save_drt_results_txt(
-                    txt_path, s.chosen_file, s.freq_drt, s.drt_result)
-
-                png_path = os.path.join(
-                    s.save_dir,
-                    f"{s.base_name}_DRT_{s.fit_count}.png")
-                self.drt_results_tab.canvas_widget.save_figure(png_path)
-
-                self.log_viewer.append(
-                    f"Auto-saved: {os.path.basename(csv_path)}, "
-                    f"{os.path.basename(txt_path)}, "
-                    f"{os.path.basename(png_path)}")
-
+            paths = self._write_results(('csv', 'txt', 'png'))
+            self.log_viewer.append(
+                "Auto-saved: " + ", ".join(map(os.path.basename, paths)))
         except Exception as e:
             self.log_viewer.append(f"Auto-save error: {e}")
 
@@ -972,9 +857,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         self._settings.setValue("geometry", self.saveGeometry())
         self._settings.setValue("windowState", self.saveState())
-        # Clean up all workers before closing
-        self._cleanup_worker('_kk_worker')
-        self._cleanup_worker('_fit_worker')
-        self._cleanup_worker('_drt_worker')
-        gc.collect()
+        self._stop_analyses()
+        for worker in list(self._retired_workers):
+            worker.wait()
         event.accept()

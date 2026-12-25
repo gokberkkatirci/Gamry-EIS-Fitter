@@ -2,6 +2,9 @@
 DRT plot renderer — reimplements plot_drt_results for embedded canvas.
 Renders onto a provided matplotlib Figure (no plt.show/plt.close).
 """
+import os
+
+import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.gridspec import GridSpec
 from eis_fitter.gui.theme import ThemeManager
@@ -34,6 +37,7 @@ def render_drt_results(fig, freq, zreal, zimag, drt_result, sign_conv,
     p = palette or ThemeManager.instance().current_palette
 
     fig.set_facecolor(p['plot_bg'])
+    line = '#7fc4f0' if p['name'] == 'dark' else 'navy'
 
     gamma = drt_result['gamma']
     log_tau = drt_result['log_tau']
@@ -44,14 +48,10 @@ def render_drt_results(fig, freq, zreal, zimag, drt_result, sign_conv,
     rmse = drt_result['rmse']
     r2 = drt_result['r2']
 
-    omega = 2.0 * np.pi * freq
-    tau_grid = 10.0 ** log_tau
-
-    import os
     gs = GridSpec(3, 2, figure=fig,
-                  height_ratios=[0.95, 1.5, 0.85],
-                  hspace=0.75, wspace=0.40,
-                  left=0.07, right=0.91, bottom=0.08, top=0.94)
+                  height_ratios=[0.95, 1.6, 1.0],
+                  hspace=0.55, wspace=0.34,
+                  left=0.075, right=0.94, bottom=0.06, top=0.97)
 
     # -- Top-left: Title --
     ax_title = fig.add_subplot(gs[0, 0])
@@ -91,10 +91,10 @@ def render_drt_results(fig, freq, zreal, zimag, drt_result, sign_conv,
         ['Inductance', inductance],
         ['FWHM coeff.', f'{fwhm_coeff}'],
         ['Non-negativity', 'Yes' if non_neg else 'No'],
-        ['R\u221e', f'{R_inf:.6f} \u03a9'],
-        ['R_pol', f'{R_pol:.6f} \u03a9'],
-        ['L_ind', f'{L_ind:.4e} H'],
-        ['RMSE', f'{rmse:.6f} \u03a9'],
+        ['R\u221e', engine.eng_str(R_inf, '\u03a9')],
+        ['R_pol', engine.eng_str(R_pol, '\u03a9')],
+        ['L_ind', engine.eng_str(L_ind, 'H')],
+        ['RMSE', engine.eng_str(rmse, '\u03a9')],
         ['R\u00b2', f'{r2:.6f}'],
     ]
 
@@ -118,11 +118,16 @@ def render_drt_results(fig, freq, zreal, zimag, drt_result, sign_conv,
     ax1 = fig.add_subplot(gs[1, 0])
     _style_axes(ax1, p)
     ax1.fill_between(log_tau, 0, gamma, color='steelblue', alpha=0.3)
-    ax1.plot(log_tau, gamma, '-', lw=2, color='navy',
+    ax1.plot(log_tau, gamma, '-', lw=2, color=line,
              label=r'$\gamma(\log\tau)$')
     ax1.set_xlabel(r'$\log_{10}(\tau\,/\,\mathrm{s})$', fontsize=12)
-    ax1.set_ylabel(r'$\gamma\;(\Omega)$', fontsize=12)
-    ax1.set_title("DRT Spectrum", fontsize=12, fontweight='bold')
+    ax1.set_ylabel(r'$\gamma\;(\Omega$ per decade of $\tau)$', fontsize=12)
+    # Gray: time constants outside the measured frequencies
+    tau_lo, tau_hi = np.log10(drt_result["tau_range"])
+    for edges in ((log_tau[0], tau_lo), (tau_hi, log_tau[-1])):
+        ax1.axvspan(*edges, color="gray", alpha=0.15, lw=0, zorder=0)
+    ax1.set_title("DRT Spectrum (gray: outside the measured range)",
+                  fontsize=11, fontweight='bold')
     ax1.set_xlim(log_tau[0], log_tau[-1])
     ax1.set_ylim(bottom=0,
                  top=gamma.max() * 1.35 if gamma.max() > 0 else 1)
@@ -139,39 +144,23 @@ def render_drt_results(fig, freq, zreal, zimag, drt_result, sign_conv,
     ax1_top.set_xlabel("Frequency", fontsize=9, color=p['text_muted'])
     ax1_top.tick_params(colors=p['plot_tick'])
 
-    # Mark peaks
-    from scipy.signal import find_peaks as _find_peaks
-    peak_indices, _ = _find_peaks(
-        gamma, height=0.05 * gamma.max(), distance=5,
-        prominence=0.02 * gamma.max())
-    import matplotlib.pyplot as plt
-    peak_colors_drt = plt.cm.tab10(
-        np.linspace(0, 0.9, max(len(peak_indices), 1)))
+    # Mark peaks with the resistance under each of them
+    peaks = engine.find_drt_peaks(drt_result)
+    peak_colors_drt = plt.cm.tab10(np.linspace(0, 0.9, max(len(peaks), 1)))
     box_bg = p['plot_axes_bg'] if p['name'] == 'dark' else 'white'
-    for ip, pi in enumerate(peak_indices):
-        f_peak = 1.0 / (2.0 * np.pi * tau_grid[pi])
+    for color, peak in zip(peak_colors_drt, peaks):
+        if not peak['measured']:
+            continue
         ax1.annotate(
-            f"f={engine.eng_str(f_peak, 'Hz')}\n"
-            f"\u03c4={tau_grid[pi]:.2e} s\n"
-            f"\u03b3={gamma[pi]:.4f} \u03a9",
-            (log_tau[pi], gamma[pi]),
-            fontsize=7, fontweight='bold', color=peak_colors_drt[ip],
+            f"R={engine.eng_str(peak['resistance'], chr(0x3a9))}\n"
+            f"\u03c4={engine.eng_str(peak['tau'], 's')}\n"
+            f"f={engine.eng_str(peak['freq'], 'Hz')}",
+            (np.log10(peak['tau']), peak['gamma']),
+            fontsize=7, fontweight='bold', color=color,
             textcoords='offset points', xytext=(0, 12), ha='center',
-            arrowprops=dict(arrowstyle='->', color=peak_colors_drt[ip],
-                            lw=1.2),
+            arrowprops=dict(arrowstyle='->', color=color, lw=1.2),
             bbox=dict(boxstyle='round,pad=0.2', facecolor=box_bg, alpha=0.8))
 
-    info_box_face = p['plot_axes_bg'] if p['name'] == 'dark' else 'wheat'
-    info_txt = (f"R\u221e = {R_inf:.4f} \u03a9\n"
-                f"R_pol = {R_pol:.4f} \u03a9\n"
-                f"\u03bb = {lam:.2e}\n"
-                f"RMSE = {rmse:.4e}\n"
-                f"R\u00b2 = {r2:.6f}\n"
-                f"Peaks: {len(peak_indices)}")
-    ax1.text(0.98, 0.98, info_txt, transform=ax1.transAxes, fontsize=7,
-             ha='right', va='top', fontfamily='monospace',
-             bbox=dict(boxstyle='round', facecolor=info_box_face, alpha=0.85),
-             color=p['plot_text'])
     ax1.legend(fontsize=9, loc='upper left')
 
     # -- Middle-right: Nyquist --
@@ -189,7 +178,7 @@ def render_drt_results(fig, freq, zreal, zimag, drt_result, sign_conv,
     ax2.set_xlabel("Z' (\u03a9)", fontsize=11)
     ax2.set_ylabel(ylabel_nq, fontsize=11)
     ax2.set_title("Nyquist Plot (DRT Fit)", fontsize=11, fontweight='bold')
-    ax2.set_aspect('equal', adjustable='box')
+    ax2.set_aspect('equal', adjustable='datalim')
     ax2.grid(True, alpha=0.3, ls='--', color=p['plot_grid'])
     ax2.legend(fontsize=9)
     engine.apply_eng_format(ax2, 'both')
@@ -214,7 +203,7 @@ def render_drt_results(fig, freq, zreal, zimag, drt_result, sign_conv,
     ax3.set_ylabel("|Z| (\u03a9)", fontsize=11, color='tab:blue')
     ax3.loglog(freq, Zmod_m, 'o', ms=4, color='tab:blue',
                label='|Z| meas', alpha=0.6)
-    ax3.loglog(freq, Zmod_f, '-', lw=2.5, color='navy',
+    ax3.loglog(freq, Zmod_f, '-', lw=2.5, color=line,
                label='|Z| DRT fit')
     ax3.tick_params(axis='y', labelcolor='tab:blue')
 
@@ -237,12 +226,7 @@ def render_drt_results(fig, freq, zreal, zimag, drt_result, sign_conv,
     # -- Bottom-right: Residuals --
     ax4 = fig.add_subplot(gs[2, 1])
     _style_axes(ax4, p)
-    res_real = zreal - Z_fit.real
-    res_imag = zimag - Z_fit.imag
-    Z_mag = np.sqrt(zreal**2 + zimag**2)
-    Z_mag_safe = np.where(Z_mag > 1e-15, Z_mag, 1e-15)
-    res_real_pct = 100.0 * res_real / Z_mag_safe
-    res_imag_pct = 100.0 * res_imag / Z_mag_safe
+    res_real_pct, res_imag_pct = engine.relative_residuals(zreal, zimag, Z_fit)
 
     ax4.semilogx(freq, res_real_pct, 'o-', ms=3, color='steelblue',
                  label="Z' residual %")

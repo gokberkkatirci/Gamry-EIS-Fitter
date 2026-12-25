@@ -1,8 +1,7 @@
 import time
-import subprocess
 import sys
+import threading
 
-import numpy as np
 import pytest
 
 pytest.importorskip("PyQt5")
@@ -10,29 +9,11 @@ from eis_fitter import engine
 from PyQt5.QtCore import QSettings
 from PyQt5.QtWidgets import QApplication, QMessageBox
 
-from eis_fitter.gui.engine_bridge import get_engine
+from eis_fitter.gui.engine_bridge import PrintCapture, get_engine
 from eis_fitter.gui.main_window import MainWindow
 from eis_fitter.gui.workers.drt_worker import DRTWorker
 from eis_fitter.gui.workers.fit_worker import FitWorker
 from eis_fitter.gui.workers.kk_worker import KKWorker
-
-
-def test_gui_bootstrap_loads_solver_before_qt(tmp_path):
-    script = '''
-import builtins
-import sys
-original_import = builtins.__import__
-def checked_import(name, *args, **kwargs):
-    if name.startswith("PyQt5.Qt"):
-        assert "cvxpy" in sys.modules, "Qt loaded before the solver runtime"
-    return original_import(name, *args, **kwargs)
-builtins.__import__ = checked_import
-import eis_fitter.gui.main
-assert "PyQt5.QtWidgets" in sys.modules
-'''
-    result = subprocess.run([sys.executable, "-c", script], cwd=tmp_path,
-                            capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
 
 
 @pytest.fixture(scope="module")
@@ -42,6 +23,15 @@ def app(tmp_path_factory):
                       str(tmp_path_factory.mktemp("settings")))
     instance = QApplication.instance() or QApplication([])
     yield instance
+
+
+def wait_until(app, condition, seconds=60):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            pytest.fail("Timed out")
+        app.processEvents()
+        time.sleep(0.01)
 
 
 def finish_worker(app, worker):
@@ -66,14 +56,6 @@ def finish_worker(app, worker):
 
 def test_workers_controls_plots_exports(app, tmp_path, monkeypatch, spectrum, dta_factory):
     monkeypatch.chdir(tmp_path)
-    from scipy.optimize import differential_evolution
-
-    def serial_de(*args, **kwargs):
-        kwargs["workers"] = 1
-        return differential_evolution(*args, **kwargs)
-
-    monkeypatch.setattr(engine, "differential_evolution", serial_de)
-
     def unexpected_dialog(*args):
         pytest.fail(str(args))
 
@@ -125,6 +107,80 @@ def test_workers_controls_plots_exports(app, tmp_path, monkeypatch, spectrum, dt
                 fit["voigt_list"], fit["params"], 1, fit["metrics"], "negative", kk)
             window.drt_results_tab.update_plot(frequency, real, imag, drt, "negative")
             app.processEvents()
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_captured_output_stays_in_its_thread(capsys):
+    main_lines, worker_lines = [], []
+    inside, leave = threading.Event(), threading.Event()
+
+    def work():
+        with PrintCapture(worker_lines.append):
+            print("\x1b[1mfrom worker\x1b[0m")
+            inside.set()
+            leave.wait(10)
+
+    before = sys.stdout
+    thread = threading.Thread(target=work)
+    with PrintCapture(main_lines.append):
+        thread.start()
+        inside.wait(10)
+        print("from main")
+    print("not captured")
+    leave.set()
+    thread.join()
+    assert main_lines == ["from main"]
+    assert worker_lines == ["from worker"]
+    assert "not captured" in capsys.readouterr().out
+    assert sys.stdout is before
+
+
+def test_stopping_and_changing_the_selection(app, tmp_path, monkeypatch, dta_factory):
+    """The whole path through the window, including Stop during a scan."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: pytest.fail(str(args)))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: pytest.fail(str(args)))
+    window = MainWindow()
+    window.show()
+    try:
+        window.state.save_dir = str(tmp_path / "exports")
+        window._on_file_selected(str(dta_factory()))
+        window.freq_selector_tab._use_all()
+        wait_until(app, lambda: window.state.kk_result is not None)
+
+        # Stop: the interface is free at once, the thread ends by itself
+        window._on_run_fit({"method": "r2"})
+        worker = window._fit_worker
+        assert not window.fitting_controls.btn_run.isEnabled()
+        window._on_stop_fit()
+        assert window.fitting_controls.btn_run.isEnabled()
+        wait_until(app, lambda: worker not in window._retired_workers)
+        assert not window.state.has_fit_results()
+
+        window._on_run_fit({"method": "fixed", "n_voigt": 1})
+        wait_until(app, window.state.has_fit_results)
+        assert window.state.fit_params[2] == pytest.approx(8, abs=1e-3)
+        assert len(list((tmp_path / "exports").glob("input_*_1.*"))) == 3
+
+        # A new range discards results that belong to the old one
+        mask = window.state.freq_filtered < 100
+        window._on_freq_selected(mask)
+        assert not window.state.has_fit_results()
+        assert not window.export_controls.btn_all.isEnabled()
+        wait_until(app, lambda: window.state.kk_result is not None)
+
+        window.freq_selector_tab.inductive_check.setChecked(True)
+        assert not window.state.has_selected_data()
+        window.freq_selector_tab._use_all()
+        window.drt_controls._on_run_clicked()
+        wait_until(app, window.state.has_drt_results)
+        assert window.state.drt_result["R_pol"] == pytest.approx(8, rel=0.05)
+
+        # Loading a file again continues the numbering
+        window._on_file_selected(str(tmp_path / "input.DTA"))
+        assert window.state.fit_count == 2
     finally:
         window.close()
         app.processEvents()

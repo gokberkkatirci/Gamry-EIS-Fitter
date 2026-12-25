@@ -2,6 +2,9 @@
 ECM fit plot renderer — reimplements plot_fit_with_components for embedded canvas.
 Renders onto a provided matplotlib Figure (no plt.show/plt.close).
 """
+import os
+
+import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.gridspec import GridSpec
 from eis_fitter.gui.theme import ThemeManager
@@ -35,17 +38,16 @@ def render_ecm_fit(fig, freq, zreal, zimag, Z_fit, Z_base, voigt_list,
     p = palette or ThemeManager.instance().current_palette
 
     fig.set_facecolor(p['plot_bg'])
+    line = '#7fc4f0' if p['name'] == 'dark' else 'navy'
 
     omega = 2.0 * np.pi * freq
-    colors = __import__('matplotlib').cm.tab10(
-        np.linspace(0, 0.7, max(n_voigt, 1)))
+    colors = plt.cm.tab10(np.linspace(0, 0.7, max(n_voigt, 1)))
     has_kk = kk_result is not None
 
-    import os
     gs = GridSpec(3, 2, figure=fig,
-                  height_ratios=[0.85, 1.5, 0.85],
-                  hspace=0.65, wspace=0.38,
-                  left=0.07, right=0.91, bottom=0.08, top=0.88)
+                  height_ratios=[0.85, 1.6, 1.0],
+                  hspace=0.42, wspace=0.34,
+                  left=0.075, right=0.94, bottom=0.06, top=0.91)
 
     # -- Suptitle --
     _title_file = ''
@@ -68,7 +70,7 @@ def render_ecm_fit(fig, freq, zreal, zimag, Z_fit, Z_base, voigt_list,
         ['Data points', f'{len(freq)}'],
         ['Freq. range', f'{engine.eng_str(freq.min(), "Hz")} \u2013 '
                         f'{engine.eng_str(freq.max(), "Hz")}'],
-        ['RMSE', f'{metrics["rmse"]:.6f} \u03a9'],
+        ['RMSE', engine.eng_str(metrics["rmse"], "\u03a9")],
         ['R\u00b2', f'{metrics["r2"]:.6f}'],
     ]
     if 'bic' in metrics:
@@ -103,7 +105,8 @@ def render_ecm_fit(fig, freq, zreal, zimag, Z_fit, Z_base, voigt_list,
 
     # -- Top-right: ECM circuit diagram --
     ax_circ = fig.add_subplot(gs[0, 1])
-    engine._draw_ecm_circuit(ax_circ, n_voigt, params)
+    engine._draw_ecm_circuit(ax_circ, n_voigt, params,
+                             dark=p['name'] == 'dark')
 
     # -- Middle-left: Nyquist --
     ax1 = fig.add_subplot(gs[1, 0])
@@ -130,8 +133,7 @@ def render_ecm_fit(fig, freq, zreal, zimag, Z_fit, Z_base, voigt_list,
     for i in range(n_voigt):
         idx = 2 + 3 * i
         Ri, Qi, ai = params[idx], params[idx+1], params[idx+2]
-        rq_i = Ri * Qi
-        tau_i = (rq_i ** (1.0 / ai)) if (rq_i > 0 and ai > 0) else rq_i
+        tau_i = engine.branch_tau(Ri, Qi, ai)
         Zv_fine = engine.Z_voigt(omega_fine, Ri, Qi, ai)
         arc_data.append((Ri, Qi, ai, tau_i, Zv_fine))
 
@@ -151,7 +153,8 @@ def render_ecm_fit(fig, freq, zreal, zimag, Z_fit, Z_base, voigt_list,
         if len(xm) > 2:
             ax1.fill_between(xm, 0, ym, color=colors[i], alpha=0.10, zorder=1)
         ax1.plot(xm, ym, '--', lw=1.5, color=colors[i],
-                 label=f"RC{i+1} (R={Ri:.4f}, a={ai:.3f})",
+                 label=f"R{i+1} = {engine.eng_str(Ri, chr(0x3a9))}, "
+                       f"\u03b1 = {ai:.3f}",
                  zorder=3, alpha=0.7)
 
     engine._annotate_freq_on_nyquist(
@@ -187,7 +190,7 @@ def render_ecm_fit(fig, freq, zreal, zimag, Z_fit, Z_base, voigt_list,
     ax2.set_ylabel("|Z| (\u03a9)", fontsize=11, color='tab:blue')
     ax2.loglog(freq, Zmod_m, 'o', ms=4, color='tab:blue',
                label='|Z| meas', alpha=0.6)
-    ax2.loglog(freq, Zmod_f, '-', lw=2.5, color='navy',
+    ax2.loglog(freq, Zmod_f, '-', lw=2.5, color=line,
                label='|Z| circuit fit')
     ax2.tick_params(axis='y', labelcolor='tab:blue')
 
@@ -220,20 +223,18 @@ def render_ecm_fit(fig, freq, zreal, zimag, Z_fit, Z_base, voigt_list,
     # -- Bottom-left: Circuit residuals --
     ax3 = fig.add_subplot(gs[2, 0])
     _style_axes(ax3, p)
-    res_real = zreal - Z_fit.real
-    res_imag = zimag - Z_fit.imag
+    res_real, res_imag = engine.relative_residuals(zreal, zimag, Z_fit)
     ax3.semilogx(freq, res_real, 'o-', ms=3, color='steelblue',
-                 label='Zreal res.')
+                 label="Z' residual %")
     ax3.semilogx(freq, res_imag, 's-', ms=3, color='tomato',
-                 label='Zimag res.')
+                 label="Z'' residual %")
     ax3.axhline(0, color=p['plot_tick'], lw=0.8, ls='--')
     ax3.set_xlabel("Frequency (Hz)", fontsize=11)
-    ax3.set_ylabel("Residual (\u03a9)", fontsize=11)
+    ax3.set_ylabel("Relative Residual (%)", fontsize=11)
     ax3.set_title("Circuit Fit Residuals", fontsize=11, fontweight='bold')
     ax3.legend(fontsize=8)
     ax3.grid(True, alpha=0.3, ls='--', color=p['plot_grid'])
     engine.apply_eng_format(ax3, 'x')
-    engine.apply_eng_format(ax3, 'y')
 
     # -- Bottom-right: KK residuals --
     ax4 = fig.add_subplot(gs[2, 1])
@@ -251,7 +252,8 @@ def render_ecm_fit(fig, freq, zreal, zimag, Z_fit, Z_base, voigt_list,
         box_bg = p['plot_axes_bg']
         ax4.text(0.98, 0.98,
                  f"KK: {status_txt}\nM={kk_result['n_rc']}\n"
-                 f"mean |res|={kk_result['mean_res_pct']:.3f}%",
+                 f"mean |res|={kk_result['mean_res_pct']:.3f}%\n"
+                 f"max |res|={kk_result['max_res_pct']:.3f}%",
                  transform=ax4.transAxes, fontsize=7,
                  ha='right', va='top', color=status_clr, fontweight='bold',
                  bbox=dict(boxstyle='round', facecolor=box_bg, alpha=0.8))

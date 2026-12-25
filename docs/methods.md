@@ -1,6 +1,6 @@
 # Methods and limitations
 
-This guide describes the implementation in version 0.1.0. The settings below are software defaults and search limits, not experimentally established operating limits for a particular material or cell.
+This guide describes the implementation in version 0.2.0. The settings below are software defaults and search limits, not experimentally established operating limits for a particular material or cell.
 
 ## Circuit and conventions
 
@@ -13,53 +13,43 @@ Z(ω) = jωL + Rs + Σ Ri / [1 + (jωτi)^αi]
 
 Frequency is in Hz, impedance and resistance in Ω, inductance in H, and tau in seconds. CPE exponent α is dimensionless. Q has units S·s^α and is a capacitance in farads only when α = 1. A branch has impedance equivalent to a resistor in parallel with `1 / [Q(jω)^α]`.
 
-The engine fits signed imaginary values as provided. For conventional capacitive data, Zimag is negative and the Nyquist ordinate is −Zimag. A display/filter heuristic infers the capacitive sign from the mean imaginary value of the second half of the input rows, then retains points of that sign. It neither sorts the data nor converts positive-imaginary capacitive inputs to the circuit's negative-imaginary convention. Use conventional Gamry signed data for fitting. The heuristic may be inappropriate for predominantly inductive or unusual spectra.
+The engine fits signed imaginary values as provided. For conventional capacitive data, Zimag is negative and the Nyquist ordinate is −Zimag. A display/filter heuristic infers the capacitive sign from the mean imaginary value of the lower half of the frequencies, then retains points of that sign. It neither sorts the data nor converts positive-imaginary capacitive inputs to the circuit's negative-imaginary convention. Use conventional Gamry signed data for fitting. The heuristic may be inappropriate for predominantly inductive or unusual spectra.
 
-ECM uses the retained, selected capacitive points. Consequently its series-inductance estimate may be poorly constrained. Combined/imaginary DRT uses raw points within the selected frequency interval; real-only DRT uses the selected filtered points. Component offsets in Nyquist plots are visualization choices; fit residuals refer to the total model.
+ECM uses the retained, selected capacitive points, so its series-inductance estimate may be poorly constrained. Keep the inductive points (`--keep-inductive`, or the checkbox in the frequency tab) when L or Rs matters. Combined/imaginary DRT uses raw points within the selected frequency interval; real-only DRT uses the selected filtered points. Component offsets in Nyquist plots are visualization choices; fit residuals refer to the total model.
 
 ## Fitting
 
-The global optimizer is SciPy differential evolution, followed by L-BFGS-B polishing. Internal optimization uses tau rather than Q. Restarts combine soft, absent, and hard tau-ordering penalties; the default allocation is two soft, two free, and one hard restart. At least one of each is run, so requesting one or two still executes three. Seeds are `42 + 7 × restart_index`. Peak-guided fitting uses narrower estimated bounds and its own restart logic.
+Residuals are weighted by `1 / |Zmeasured|`. For given τ and α the circuit is linear in L, Rs and Ri. The search therefore screens many (τ, α) combinations, spread on a logarithmic τ axis, with a nonnegative linear solve for the rest. The best distinct candidates are refined with SciPy's bounded trust-region least squares and an analytic Jacobian. The random seed is fixed.
 
-The objective sums squared real and imaginary residuals weighted by `1 / (|Zmeasured| + 1e-12)^2`, with the configured ordering penalty. Candidate selection compares objective values from those strategies. A parallel DE attempt falls back to serial execution if it raises an exception. Solver/platform differences can affect outcomes even with fixed seeds. Peaks and close time constants need not be uniquely identifiable.
-
-For ordinary fixed-N fitting, the bounds are:
-
-| Parameter | Implemented bound |
+| Parameter | Search range |
 | --- | --- |
 | L | 0 to 0.001 H |
-| Rs | `max(0.3 × min(abs(Zreal)), 0)` to `max(2 × min(abs(Zreal)), 0.01)` Ω |
-| Ri | 1e-8 to `3 × peak_to_peak(Zreal)` Ω; a 1 Ω span is substituted for a nonpositive span |
-| τi | Three decades beyond `1/(2πfmax)` and `1/(2πfmin)` |
+| Rs | 0 to `2 × max(abs(Zreal))` |
+| Ri | 0 to `5 ×` the larger peak-to-peak range of Zreal and Zimag |
+| τi | Three decades beyond `1/(2πfmax)` and `1/(2πfmin)`; for peak-guided fits, 1.5 decades around the selected peak |
 | αi | 0.7 to 1.0 |
 
-Peak-guided estimates change resistance and tau bounds. Inspect the engine before relying on those bounds as physical prior information.
+Standard errors come from the Jacobian at the solution. They assume that the circuit is right and the weighted residuals are independent; model error is not included. Parameters at a search limit have no error and are named in a note, as are resistances with an error above 50 %.
 
-RMSE is `sqrt(sum(|Zmeasured − Zfit|²) / N)` in Ω. R² uses the combined real-and-imaginary unweighted sum of squares about their separate means; it is reported as zero if that total variation is zero. These metrics differ from the weighted optimization objective.
-
-The BIC scan minimizes `N × ln(RSS/N + 1e-30) + k × ln(N)`, where N is the number of complex frequency points, k is the circuit parameter count, and RSS is the unweighted complex residual sum of squares. This is the implemented selection score; do not interchange it with definitions counting 2N real observations. Best-R² selection adds no complexity penalty.
+RMSE is in Ω; the relative RMSE is in percent of |Z|. R² uses the unweighted sums of squares. BIC is `2N × ln(S/2N) + k × ln(2N)`, where S is the weighted residual sum of squares and 2N counts real and imaginary values. The scan stops after three sizes without improvement and returns the smallest circuit within 2 of the lowest score. Best-R² selection adds no complexity penalty.
 
 ## KK residual check
 
-The check fits a linear model consisting of a series resistance, fixed-tau RC branches, and an inductance term using ordinary least squares. Tau is log-spaced over one decade beyond each measured-frequency limit. It scans from two RC branches up to the point count, retains the lowest mean relative complex residual, and stops after at least three branches when that residual is below 1%. A plateau check is also present.
-
-Relative complex residual is `100 × |Zmeasured − ZKK| / max(|Zmeasured|, 1e-15)`. The pass flag means the mean is below 1%. This residual-based rule is not the full literature robustness procedure, and a pass does not establish linearity, stationarity, causality, or a unique physical model. Inspect residual structure and measurement conditions. Background: [1].
+A series resistance, an inductance and M RC branches with fixed, log-spaced τ are fitted by linear least squares, weighted by `1 / |Z|`. M runs up to three per decade and at most two thirds of the points; the smallest M within 10 % of the lowest mean residual is used. The pass flag means that the mean relative complex residual is below 1 %; the largest residual and its frequency are reported as well. Slow drift can stay below this limit. A pass does not establish linearity, stationarity, causality, or a unique physical model. Background: [1].
 
 ## DRT
 
-The DRT discretization uses Gaussian radial basis functions on log10(tau), Tikhonov regularization, and optional nonnegative coefficients. The grid extends one decade beyond each reciprocal-frequency limit, with `max(2N, 80)` nodes. FWHM is the width coefficient times grid spacing. The regularizer is an unscaled first- or second-difference matrix. Settings and lambda values therefore depend on the discretization; they are not universal physical quantities.
+The distribution γ(log10 τ) is a sum of Gaussian basis functions with FWHM = grid spacing / width coefficient, as in DRTtools [2, 3]. The grid extends one decade beyond the measured range, with `max(2N, 80)` nodes. Tikhonov regularization penalizes first or second differences. The distribution, R∞ and L are solved together in one least-squares problem, nonnegative by default. λ depends on the discretization and is not a physical quantity.
 
-The terminal defaults to mGCV selection; direct `compute_drt` calls default to custom λ = 0.001. Available selection methods are custom, GCV, modified GCV, and L-curve. Real, imaginary, or combined components can be used. An inductance term is optional and has no effect for real-only data. Imaginary-only analysis cannot identify the series resistance.
+λ can be set by hand or chosen by GCV, modified GCV (ρ = 1.3 below 50 data values, otherwise 2 [4]), or the L-curve. The automatic inductance setting adds L only if points with a phase above about +3° exist.
 
-For nonnegative solves, CVXPY with OSQP is attempted first; the existing active-set clipping heuristic is used if that solve fails. With additional resistance/inductance terms, the engine estimates those terms, solves for nonnegative DRT coefficients, then refines the additional terms. This is not a single jointly constrained optimization. Singular or ill-conditioned systems may fail. The polarisation-resistance estimate integrates the fitted coefficients over log10(tau). Inspect reconstruction error and stability under regularization changes before interpreting it physically.
+`gamma` is the distribution in Ω per decade of τ; divide by ln 10 for γ(ln τ). `R_pol` is its integral. Peak resistances are integrals between neighboring minima. Peaks outside the measured frequencies are marked and should not be interpreted. Noise can create small side peaks. Imaginary-only data cannot identify R∞.
 
-The returned `gamma` array contains fitted RBF coefficients, rather than the continuous distribution reconstructed by summing those basis functions. The `R_pol` field integrates that coefficient array. Its normalization has not been established as a quantitative polarisation resistance; do not use absolute DRT amplitudes or `R_pol` as validated physical measurements. This initial release preserves the existing calculation.
-
-The methodology relates to DRT literature [2, 3]; this software does not implement all features of DRTtools, establish numerical equivalence to it, or provide Bayesian uncertainty intervals. DRT peaks alone do not identify a mechanism.
+**Results from version 0.1.0:** `gamma` and `R_pol` were wrong there (about 1.9 times too high in the test case). Recalculate them.
 
 ## Verification limits
 
-Automated tests use generated circuit spectra, parser edge cases, equation limits, optimizer recovery, KK/DRT smoke cases, and GUI worker/plot/export integration. They do not validate an experimental setup, measurement protocol, chemistry, or parameter uncertainty. No uncertainty propagation or confidence-interval calculation is provided.
+Automated tests use generated spectra with known parameters, parser edge cases, and the GUI. In the test circuit with 13 Ω polarization resistance, DRT returns 13.1 ± 0.2 Ω at 0.2 % noise. The tests do not validate an experimental setup, measurement protocol, or chemistry.
 
 ## References
 
@@ -68,3 +58,5 @@ Automated tests use generated circuit spectra, parser edge cases, equation limit
 [2] T. H. Wan, M. Saccoccio, C. Chen, F. Ciucci, “Influence of the discretization methods on the distribution of relaxation times deconvolution: implementing radial basis functions with DRTtools,” *Electrochimica Acta*, 184, 483–499, 2015. DOI: [10.1016/j.electacta.2015.09.097](https://doi.org/10.1016/j.electacta.2015.09.097). Checked against the authors’ [DRTtools repository](https://github.com/ciuccislab/DRTtools).
 
 [3] Wang et al., “DRTtools: Freely Accessible Distribution of Relaxation Times Analysis for Electrochemical Impedance Spectroscopy,” *ACS Electrochemistry*, 1(12), 2680–2689, 2025. DOI: [10.1021/acselectrochem.5c00334](https://pubs.acs.org/doi/10.1021/acselectrochem.5c00334).
+
+[4] A. Maradesa, B. Py, T. H. Wan, M. B. Effat, F. Ciucci, “Selecting the Regularization Parameter in the Distribution of Relaxation Times,” *Journal of the Electrochemical Society*, 170, 030502, 2023. DOI: [10.1149/1945-7111/acbca4](https://doi.org/10.1149/1945-7111/acbca4).

@@ -5,17 +5,19 @@ Circuit: L + Rs + sum(R || CPE). See docs/methods.md for conventions.
 
 from . import __version__
 
-# Initialize native optimization libraries before any GUI backend loads Qt.
-import cvxpy as cp
-import numpy as np
+import csv
+from datetime import datetime
+import os
+import re
+import sys
+
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
 from matplotlib.gridspec import GridSpec
-from scipy.optimize import differential_evolution, minimize
-import os
-import sys
-import csv
-from datetime import datetime
+import numpy as np
+from scipy.integrate import trapezoid
+from scipy.optimize import least_squares, lsq_linear, minimize_scalar, nnls
+from scipy.signal import find_peaks
 
 # ---- Portable default font for all plots ----
 plt.rcParams["font.family"] = "DejaVu Sans"
@@ -121,6 +123,17 @@ def find_all_dta_files(root_dir="."):
     return dta_files
 
 
+def next_result_index(output_dir, base_name):
+    """First number that no earlier export of this file uses."""
+    pattern = re.compile(re.escape(base_name) + r"_.*?_?(\d+)\.(?:csv|txt|png)$",
+                         re.IGNORECASE)
+    used = [0]
+    if os.path.isdir(output_dir):
+        used += [int(match.group(1)) for name in os.listdir(output_dir)
+                 if (match := pattern.match(name))]
+    return max(used) + 1
+
+
 def display_path(filepath, start="."):
     """Use a relative path when possible, or an absolute path across drives."""
     try:
@@ -164,6 +177,9 @@ def select_dta_file(dta_files):
 def read_dta_file(filepath):
     """
     Read EIS data from a Gamry .DTA file.
+
+    Decimal commas are accepted.  The table ends at an empty line or at the
+    next keyword line, which Gamry writes when a measurement was aborted.
     Returns: freq (Hz), Zreal (Ohm), Zimag (Ohm) as numpy arrays.
     """
     with open(filepath, "r", encoding="latin-1") as handle:
@@ -184,8 +200,10 @@ def read_dta_file(filepath):
         if not line.strip():
             break
         fields = line.strip().split("\t")
+        if not line[0].isspace() and re.match(r"[A-Za-z_]{2,}", fields[0]):
+            break
         try:
-            row = [float(fields[index]) for index in columns]
+            row = [float(fields[index].replace(",", ".")) for index in columns]
         except (ValueError, IndexError) as exc:
             raise ValueError(
                 f"Malformed ZCURVE row at line {line_number}."
@@ -222,14 +240,18 @@ def validate_spectrum(freq, zreal, zimag, min_points=5):
 # SECTION 5: Data Filtering (remove inductive region)
 # ============================================================
 
-def filter_capacitive_region(freq, zreal, zimag):
+def filter_capacitive_region(freq, zreal, zimag, keep_inductive=False):
     """
     Keep only the capacitive region of the Nyquist plot.
     Gamry convention: Zimag < 0 is capacitive.
+
+    keep_inductive=True keeps every point.  Use it when the series inductance
+    or the high-frequency intercept matters, as in low-resistance cells.
     """
     freq, zreal, zimag = validate_spectrum(freq, zreal, zimag)
     n = len(freq)
-    low_freq_half = slice(n // 2, n)
+    # Lower half of the frequencies, whatever the sweep direction was.
+    low_freq_half = freq <= np.median(freq)
 
     if np.mean(zimag[low_freq_half]) < 0:
         mask = zimag < 0
@@ -237,6 +259,10 @@ def filter_capacitive_region(freq, zreal, zimag):
     else:
         mask = zimag > 0
         sign_convention = "positive"
+        warn("Zimag is positive at low frequencies. The circuit and the DRT "
+             "expect negative values for capacitive data.")
+    if keep_inductive:
+        mask = np.ones(n, dtype=bool)
 
     freq_f = freq[mask]
     zreal_f = zreal[mask]
@@ -296,286 +322,353 @@ def Z_model_components(omega, params, n_voigt):
 
 
 # ============================================================
-# SECTION 7: Fitting Engine  (tau-parameterisation, multi-restart)
+# SECTION 7: Fitting Engine
 # ============================================================
 #
-# Internal parameterisation uses time constant (tau) during
-# Differential Evolution.  Unordered time constants are heavily
-# penalised to break permutation symmetry.  Standard Q parameters
-# are returned at the end so the rest of the program is unchanged.
+# For given time constants tau_i and exponents alpha_i the circuit is
+# linear in L, Rs and R_i.  The search uses this:
+#   1. Screen many (tau, alpha) combinations, spread evenly on a
+#      logarithmic tau axis.  The best nonnegative L, Rs and R_i for each
+#      combination come from a small least-squares problem.
+#   2. Polish the best distinct candidates with a bounded trust-region
+#      least-squares solver and the analytic Jacobian.
+#   3. Return the best solution, its standard errors, and the parameters
+#      that ended up at a search limit.
 #
-# Overlapping arcs are fully supported: the ordering constraint
-# tau_1 <= tau_2 <= ... only removes duplicate permutations; it
-# does NOT prevent time constants from being arbitrarily close.
+# Residuals are weighted by 1/|Z| throughout, so every frequency counts
+# by its relative error.
 # ============================================================
 
-def build_bounds_tau(n_voigt, zreal, zimag, freq):
-    """Build parameter bounds for L + Rs + N x (R || CPE) using tau.
+ALPHA_MIN, ALPHA_MAX = 0.7, 1.0
+TAU_DECADES = 3.0          # search range beyond the measured frequencies
+L_MAX = 1e-3               # H
 
-    CPE alpha bounds are 0.7 to 1.0. The tau search extends three
-    decades beyond the reciprocal measured angular-frequency range.
-    """
-    Rs_est = np.min(np.abs(zreal))
-    R_total = np.ptp(zreal)
-    if R_total <= 0:
-        R_total = 1.0
 
-    # Estimate reasonable time constant limits from frequency range
-    # Extended by 1000x (instead of 100x) to capture convoluted arcs
-    # whose merged peak may shift outside the obvious frequency band.
-    tau_min = 1.0 / (2.0 * np.pi * freq.max() * 1000.0)
-    tau_max = 1.0 / (2.0 * np.pi * freq.min() / 1000.0)
+class FitCancelled(Exception):
+    """Raised when the caller asks a running analysis to stop."""
 
-    bounds = [
-        (0, 1e-3),                                         # L
-        (max(Rs_est * 0.3, 0), max(Rs_est * 2.0, 0.01)),   # Rs
-    ]
-    for _ in range(n_voigt):
-        bounds.append((1e-8, R_total * 3.0))               # Ri
-        bounds.append((tau_min, tau_max))                  # tau_i
-        bounds.append((0.7, 1.0))                          # alpha_i
-    return bounds
+
+def _check_cancel(cancel):
+    if cancel is not None and cancel():
+        raise FitCancelled("Analysis stopped.")
 
 
 def Z_model_tau(omega, params, n_voigt):
-    """ZARC model parameterised directly by time constant tau."""
-    L = params[0]
-    Rs = params[1]
-    Z = 1j * omega * L + Rs
+    """Circuit impedance with branches given as R, tau, alpha."""
+    Z = 1j * omega * params[0] + params[1]
     for i in range(n_voigt):
-        idx = 2 + 3 * i
-        R = params[idx]
-        tau = params[idx + 1]
-        alpha = params[idx + 2]
-        Z += R / (1.0 + (1j * omega * tau)**alpha)
+        R, tau, alpha = params[2 + 3 * i:5 + 3 * i]
+        Z = Z + R / (1.0 + (1j * omega * tau) ** alpha)
     return Z
 
 
-def objective_tau(params, omega, zreal_exp, zimag_exp, n_voigt,
-                  penalty_mode="none"):
-    """Modulus-weighted least-squares objective with configurable ordering.
+def _model_jacobian(omega, params, n_voigt):
+    """Complex derivatives of the model for L, Rs, R_i, log10(tau_i), alpha_i."""
+    jac = np.empty((len(omega), 2 + 3 * n_voigt), dtype=complex)
+    jac[:, 0] = 1j * omega
+    jac[:, 1] = 1.0
+    for i in range(n_voigt):
+        R, tau, alpha = params[2 + 3 * i:5 + 3 * i]
+        log_term = np.log(1j * omega * tau)
+        power = np.exp(alpha * log_term)
+        arc = 1.0 / (1.0 + power)
+        jac[:, 2 + 3 * i] = arc
+        jac[:, 3 + 3 * i] = -R * power * alpha * np.log(10.0) * arc ** 2
+        jac[:, 4 + 3 * i] = -R * power * log_term * arc ** 2
+    return jac
 
-    penalty_mode controls how out-of-order time constants are handled:
-      "none"  – no ordering constraint at all (best for convoluted arcs,
-                lets the optimizer freely explore overlapping tau regions).
-      "soft"  – adds a smooth quadratic penalty that gently nudges taus
-                toward ascending order without creating a cliff edge.
-                This preserves gradients so L-BFGS-B polish works well.
-      "hard"  – legacy behaviour: returns 1e12 for out-of-order taus.
-                Breaks DE exploration near equal taus; NOT recommended
-                for convoluted/overlapping arcs.
 
-    The default applies no ordering penalty.
-    The soft penalty uses a scaling factor relative to the geometric
-    mean of all taus so it adapts to any order of magnitude.
+def _linear_start(omega, zreal, zimag, weight, log_tau, alpha):
+    """Best nonnegative L, Rs and R_i for fixed tau and alpha."""
+    columns = [1j * omega, np.ones(len(omega), dtype=complex)]
+    columns += [1.0 / (1.0 + (1j * omega * 10.0 ** lt) ** a)
+                for lt, a in zip(log_tau, alpha)]
+    design = np.column_stack(columns) * weight[:, None]
+    A = np.vstack([design.real, design.imag])
+    b = np.concatenate([zreal * weight, zimag * weight])
+    scale = np.linalg.norm(A, axis=0)
+    scale[scale == 0] = 1.0
+    solution, residual = nnls(A / scale, b)
+    return solution / scale, residual ** 2
+
+
+def _polish(omega, zreal, zimag, weight, start, n_voigt, tau_limits, max_nfev):
+    """Refine one candidate; returns (cost, params in R/tau/alpha form)."""
+    z_scale = max(np.ptp(zreal), 1e-3 * np.max(np.abs(zreal)), 1e-12)
+    l_scale = z_scale / omega.max()
+    measured = zreal + 1j * zimag
+    scale = np.array([l_scale, z_scale] + [z_scale, 1.0, 1.0] * n_voigt)
+
+    def unpack(x):
+        params = x * scale
+        params[3::3] = 10.0 ** x[3::3]
+        return params
+
+    def residuals(x):
+        r = (Z_model_tau(omega, unpack(x), n_voigt) - measured) * weight
+        return np.concatenate([r.real, r.imag])
+
+    def jacobian(x):
+        jac = _model_jacobian(omega, unpack(x), n_voigt) * scale * weight[:, None]
+        return np.vstack([jac.real, jac.imag])
+
+    r_max = 5.0 * max(np.ptp(zreal), np.ptp(zimag), 1e-12) / z_scale
+    lower = [0.0, 0.0]
+    upper = [L_MAX / l_scale, 2.0 * np.max(np.abs(zreal)) / z_scale]
+    for lo, hi in tau_limits:
+        lower += [0.0, lo, ALPHA_MIN]
+        upper += [r_max, hi, ALPHA_MAX]
+    lower, upper = np.array(lower), np.array(upper)
+    x0 = np.array(start, dtype=float)
+    x0[3::3] = np.log10(x0[3::3])
+    others = np.ones(len(x0), dtype=bool)
+    others[3::3] = False
+    x0[others] = x0[others] / scale[others]
+    margin = 1e-6 * (upper - lower)
+    x0 = np.clip(x0, lower + margin, upper - margin)
+    result = least_squares(residuals, x0, jac=jacobian, bounds=(lower, upper),
+                           method="trf", x_scale="jac", ftol=1e-11, xtol=1e-11,
+                           gtol=1e-11, max_nfev=max_nfev)
+    return 2.0 * result.cost, unpack(result.x)
+
+
+def _fit_circuit(freq, zreal, zimag, n_voigt, maxiter, popsize, n_restarts,
+                 guesses=None, cancel=None):
+    """Shared search for automatic and peak-guided fits."""
+    n_params = 2 + 3 * n_voigt
+    if 2 * len(freq) <= n_params:
+        raise ValueError(
+            f"{n_voigt} elements need {n_params} parameters, but "
+            f"{len(freq)} points give only {2 * len(freq)} values. "
+            "Use fewer elements or a wider frequency range.")
+    omega = 2.0 * np.pi * freq
+    weight = 1.0 / np.maximum(np.hypot(zreal, zimag), 1e-15)
+    rng = np.random.default_rng(42)
+
+    log_lo = -np.log10(omega.max())
+    log_hi = -np.log10(omega.min())
+    if guesses is None:
+        tau_limits = [(log_lo - TAU_DECADES, log_hi + TAU_DECADES)] * n_voigt
+        # Start inside the measured range, with half a decade of margin.
+        lo, hi = log_lo - 0.5, log_hi + 0.5
+        n_screen = max(20, popsize * 2 * n_voigt * max(1, n_restarts) // 2)
+        grid = np.linspace(lo, hi, n_voigt + 2)[1:-1]
+        candidates = [grid] + [np.sort(rng.uniform(lo, hi, n_voigt))
+                               for _ in range(n_screen)]
+    else:
+        guesses = np.log10(np.asarray(guesses, dtype=float))
+        tau_limits = [(g - 1.5, g + 1.5) for g in guesses]
+        n_screen = max(20, popsize * max(1, n_restarts))
+        candidates = [guesses] + [guesses + rng.uniform(-0.5, 0.5, n_voigt)
+                                  for _ in range(n_screen)]
+
+    screened = []
+    for i, log_tau in enumerate(candidates):
+        if i % 25 == 0:
+            _check_cancel(cancel)
+        alpha = (np.full(n_voigt, 0.9) if i == 0
+                 else rng.uniform(ALPHA_MIN + 0.02, ALPHA_MAX - 0.02, n_voigt))
+        linear, cost = _linear_start(omega, zreal, zimag, weight, log_tau, alpha)
+        start = np.empty(n_params)
+        start[:2] = linear[:2]
+        start[2::3] = np.maximum(linear[2:], 1e-3 * max(linear[2:].max(), 1e-12))
+        start[3::3] = 10.0 ** np.asarray(log_tau)
+        start[4::3] = alpha
+        screened.append((cost, i, start))
+    screened.sort(key=lambda item: item[:2])
+    # The first candidate (even spacing or the user's peaks) is always polished.
+    n_polish = 4 * max(1, n_restarts)
+    chosen = [item for item in screened if item[1] == 0]
+    chosen += [item for item in screened if item[1] != 0][:n_polish]
+
+    info(f"Fitting {n_voigt} Voigt element(s): {n_params} parameters, "
+         f"{len(candidates)} candidates screened, {len(chosen)} refined.")
+    best_cost, best, near_best = np.inf, None, 0
+    for _, _, start in chosen:
+        _check_cancel(cancel)
+        try:
+            cost, params = _polish(omega, zreal, zimag, weight, start, n_voigt,
+                                   tau_limits, max(50, maxiter))
+        except (ValueError, np.linalg.LinAlgError):
+            continue
+        if not np.isfinite(cost):
+            continue
+        if best is None or cost < best_cost * (1 - 1e-3):
+            near_best = 1
+        elif cost <= best_cost * (1 + 1e-3):
+            near_best += 1
+        if cost < best_cost:
+            best_cost, best = cost, params
+    if best is None:
+        raise ValueError("No fit converged. Check the data and frequency range.")
+
+    order = np.argsort(best[3::3])
+    blocks = best[2:].reshape(n_voigt, 3)[order]
+    limits = [tau_limits[i] for i in order]
+    best = np.concatenate([best[:2], blocks.ravel()])
+    params = _convert_tau_to_Q(best, n_voigt)
+    Z_fit, Z_base, voigt_list = Z_model_components(omega, params, n_voigt)
+    metrics = _compute_fit_metrics(zreal, zimag, Z_fit, best_cost, n_params)
+    metrics["starts_agreeing"] = (near_best, len(chosen))
+    metrics.update(_uncertainty(omega, best, n_voigt, weight, best_cost, limits))
+    info(f"Best: relative RMSE = {metrics['rel_rmse_pct']:.3f} %,  "
+         f"RMSE = {metrics['rmse']:.4e} Ohm,  R^2 = {metrics['r2']:.6f}")
+    for message in metrics["warnings"]:
+        warn(message)
+    return params, Z_fit, Z_base, voigt_list, metrics
+
+
+def _uncertainty(omega, tau_params, n_voigt, weight, cost, tau_limits):
+    """Linearized standard errors and parameters stuck at a limit.
+
+    The errors assume that the circuit is right and that the weighted
+    residuals are independent.  Model error is not included.
     """
-    if penalty_mode == "hard" and n_voigt > 1:
-        taus = [params[3 + 3*i] for i in range(n_voigt)]
-        if not all(taus[i] <= taus[i+1] for i in range(n_voigt - 1)):
-            return 1e12
+    names = ["L", "Rs"]
+    for i in range(1, n_voigt + 1):
+        names += [f"R{i}", f"tau{i}", f"a{i}"]
+    r_values = tau_params[2::3]
+    at_limit = np.zeros(len(names), dtype=bool)
+    at_limit[0] = tau_params[0] * omega.max() < 1e-6 * r_values.max()
+    at_limit[1] = tau_params[1] < 1e-6 * r_values.max()
+    for i, (lo, hi) in enumerate(tau_limits):
+        log_tau, alpha = np.log10(tau_params[3 + 3 * i]), tau_params[4 + 3 * i]
+        at_limit[2 + 3 * i] = r_values[i] < 1e-5 * r_values.max()
+        at_limit[3 + 3 * i] = min(log_tau - lo, hi - log_tau) < 1e-3
+        at_limit[4 + 3 * i] = min(alpha - ALPHA_MIN, ALPHA_MAX - alpha) < 1e-4
 
-    Z_calc = Z_model_tau(omega, params, n_voigt)
-    dr = Z_calc.real - zreal_exp
-    di = Z_calc.imag - zimag_exp
-    w = 1.0 / (np.sqrt(zreal_exp**2 + zimag_exp**2) + 1e-12)
-    cost = np.sum(w**2 * (dr**2 + di**2))
+    jac = _model_jacobian(omega, tau_params, n_voigt) * weight[:, None]
+    jac = np.vstack([jac.real, jac.imag])
+    free = ~at_limit
+    dof = jac.shape[0] - int(free.sum())
+    covariance = np.full((len(names), len(names)), np.nan)
+    if dof > 0 and free.any():
+        sub = jac[:, free]
+        norm = np.linalg.norm(sub, axis=0)
+        norm[norm == 0] = 1.0
+        _, s, vt = np.linalg.svd(sub / norm, full_matrices=False)
+        if s[-1] > 1e-10 * s[0]:
+            inverse = (vt.T / s ** 2) @ vt / np.outer(norm, norm)
+            covariance[np.ix_(free, free)] = inverse * cost / dof
+    err = np.sqrt(np.diag(covariance))
 
-    if penalty_mode == "soft" and n_voigt > 1:
-        taus = [params[3 + 3*i] for i in range(n_voigt)]
-        # Geometric mean of taus as a natural scale factor
-        tau_geomean = np.exp(np.mean(np.log(np.clip(taus, 1e-30, None))))
-        lam = 1.0  # soft penalty weight (unit-less after normalisation)
-        for i in range(n_voigt - 1):
-            diff = taus[i] - taus[i + 1]       # positive when disordered
-            if diff > 0:
-                cost += lam * (diff / tau_geomean) ** 2
+    stderr = err.copy()          # same layout as the returned parameters
+    tau_rel_err = err[3::3] * np.log(10.0)
+    for i in range(n_voigt):
+        # ln Q = alpha ln tau - ln R, with the full covariance of the branch
+        idx = 2 + 3 * i
+        R, tau, alpha = tau_params[idx:idx + 3]
+        gradient = np.array([-1.0 / R if R > 0 else 0.0,
+                             alpha * np.log(10.0), np.log(tau)])
+        used = free[idx:idx + 3]
+        block = covariance[idx:idx + 3, idx:idx + 3][np.ix_(used, used)]
+        g = gradient[used]
+        variance = g @ block @ g if used.any() else np.nan
+        stderr[idx + 1] = tau ** alpha / R * np.sqrt(variance) if R > 0 else np.nan
 
-    return cost
+    messages = []
+    stuck = [name for name, flag in zip(names, at_limit)
+             if flag and name not in ("L",) and not name.startswith("a")]
+    if stuck:
+        messages.append("At a search limit, not determined by the data: "
+                        + ", ".join(stuck) + ".")
+    loose = [names[2 + 3 * i] for i in range(n_voigt)
+             if free[2 + 3 * i] and not err[2 + 3 * i] <= 0.5 * r_values[i]]
+    if loose:
+        messages.append("Poorly determined (error above 50 %): "
+                        + ", ".join(loose) + ". Consider fewer elements.")
+    return {"stderr": stderr, "tau_rel_err": tau_rel_err,
+            "at_limit": [n for n, flag in zip(names, at_limit) if flag],
+            "warnings": messages}
 
 
 def _convert_tau_to_Q(params_tau, n_voigt):
-    """Convert tau-parameterized params to standard Q-parameterization.
-
-    In-place converts tau → Q for each Voigt element:
-      Q = tau^alpha / R  (exact inverse of Z_ZARC tau-parameterisation)
-    """
-    params = params_tau.copy()
+    """Convert branches from R, tau, alpha to R, Q, alpha with Q = tau^alpha / R."""
+    params = np.array(params_tau, dtype=float)
     for i in range(n_voigt):
-        idx = 2 + 3 * i
-        R = params_tau[idx]
-        tau = params_tau[idx + 1]
-        alpha = params_tau[idx + 2]
-        Q = (tau**alpha) / R if R > 1e-15 else 1e-12
-        params[idx + 1] = Q
+        R, tau, alpha = params_tau[2 + 3 * i:5 + 3 * i]
+        params[3 + 3 * i] = tau ** alpha / R if R > 1e-15 else 1e-12
     return params
 
 
 def _compute_fit_metrics(zreal, zimag, Z_fit, best_cost, n_params):
-    """Compute RMSE, R², ss_res from fit residuals."""
-    ss_res = np.sum((zreal - Z_fit.real)**2 + (zimag - Z_fit.imag)**2)
+    """Fit quality in ohms (rmse, r2) and relative to |Z| (cost, bic)."""
+    squared = (zreal - Z_fit.real) ** 2 + (zimag - Z_fit.imag) ** 2
+    ss_res = np.sum(squared)
     ss_tot = np.sum((zreal - zreal.mean())**2 + (zimag - zimag.mean())**2)
-    rmse = np.sqrt(ss_res / len(zreal))
-    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
-    return {"cost": best_cost, "rmse": rmse, "r2": r2,
-            "n_params": n_params, "ss_res": ss_res}
+    relative = np.sum(squared / np.maximum(zreal ** 2 + zimag ** 2, 1e-30))
+    n_obs = 2 * len(zreal)
+    return {"cost": best_cost, "rmse": np.sqrt(ss_res / len(zreal)),
+            "rel_rmse_pct": 100.0 * np.sqrt(relative / len(zreal)),
+            "r2": 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0,
+            "n_params": n_params, "ss_res": ss_res,
+            "bic": n_obs * np.log(relative / n_obs + 1e-30)
+                   + n_params * np.log(n_obs)}
 
 
 def fit_eis(freq, zreal, zimag, n_voigt,
-            maxiter=400, popsize=25, n_restarts=5):
-    """Fit EIS data with L + Rs + n_voigt x (R || CPE).
+            maxiter=400, popsize=25, n_restarts=5, cancel=None):
+    """Fit L + Rs + n_voigt x (R || CPE).
 
-    Multi-restart differential evolution with L-BFGS-B polish.
-    Uses tau-parameterization internally to isolate overlapping arcs.
+    popsize and n_restarts set how many starting points are screened and
+    refined; maxiter limits the evaluations of each refinement.  cancel is an
+    optional function; the fit stops with FitCancelled when it returns True.
 
-    Three-strategy restart schedule for overlapping arcs:
-      Phase A (~ 40 % restarts): "soft" ordering penalty during DE.
-          Gently guides taus toward ascending order while keeping the
-          landscape smooth so DE can still find near-overlapping taus.
-      Phase B (~ 40 % restarts): "none" — completely free exploration.
-          No ordering at all; the optimizer can place taus anywhere,
-          which is essential when arcs are strongly convoluted.
-      Phase C (~ 20 % restarts): "hard" ordering during DE.
-          Retained for well-separated spectra where the strict
-          constraint breaks permutation degeneracy quickly.
-
-    All phases polish with L-BFGS-B using "soft" penalty (smooth
-    gradients, no cliff edge).  The overall best across all phases
-    and restarts is returned.
+    Returns params [L, Rs, R1, Q1, a1, ...] sorted by time constant, the fitted
+    impedance, its base part, the branch impedances, and a metrics dictionary
+    with standard errors ("stderr") and warnings.
     """
     freq, zreal, zimag = validate_spectrum(freq, zreal, zimag)
-    omega = 2.0 * np.pi * freq
-    bounds = build_bounds_tau(n_voigt, zreal, zimag, freq)
-    n_params = 2 + 3 * n_voigt
-
-    # Allocate restarts across the three penalty strategies
-    n_soft = max(1, int(round(n_restarts * 0.4)))
-    n_free = max(1, int(round(n_restarts * 0.4)))
-    n_hard = max(1, n_restarts - n_soft - n_free)
-    total_restarts = n_soft + n_free + n_hard
-
-    info(f"Fitting {n_voigt} Voigt element(s) "
-         f"({n_params} params, {total_restarts} restarts: "
-         f"{n_soft} soft + {n_free} free + {n_hard} hard) ...")
-
-    # Build schedule: list of (penalty_mode_for_DE, label)
-    schedule = (
-        [("soft",  "soft")]  * n_soft +
-        [("none",  "free")]  * n_free +
-        [("hard",  "hard")]  * n_hard
-    )
-
-    best_params_tau = None
-    best_cost = np.inf
-
-    for restart, (de_mode, label) in enumerate(schedule):
-        seed = 42 + restart * 7  # deterministic but different seeds
-
-        try:
-            result = differential_evolution(
-                objective_tau, bounds,
-                args=(omega, zreal, zimag, n_voigt, de_mode),
-                maxiter=maxiter, popsize=popsize, tol=1e-8,
-                seed=seed, disp=False,
-                workers=-1, updating="deferred",
-            )
-        except Exception:
-            result = differential_evolution(
-                objective_tau, bounds,
-                args=(omega, zreal, zimag, n_voigt, de_mode),
-                maxiter=maxiter, popsize=popsize, tol=1e-8,
-                seed=seed, disp=False, workers=1,
-            )
-
-        # Polish with L-BFGS-B using "soft" penalty (smooth gradients)
-        result2 = minimize(
-            objective_tau, result.x,
-            args=(omega, zreal, zimag, n_voigt, "soft"),
-            method="L-BFGS-B", bounds=bounds,
-        )
-
-        # Also try polish with NO penalty — important for convoluted arcs
-        result3 = minimize(
-            objective_tau, result.x,
-            args=(omega, zreal, zimag, n_voigt, "none"),
-            method="L-BFGS-B", bounds=bounds,
-        )
-
-        # Pick the best among DE result and both polishes
-        candidates = [
-            (result.fun, result.x),
-            (result2.fun, result2.x),
-            (result3.fun, result3.x),
-        ]
-        cost, params = min(candidates, key=lambda c: c[0])
-
-        is_new_best = cost < best_cost
-        if is_new_best:
-            best_cost = cost
-            best_params_tau = params.copy()
-
-        print(f"    restart {restart + 1}/{total_restarts} [{label}]: "
-              f"cost = {cost:.4e}"
-              + (" *best*" if is_new_best else ""))
-
-    # Convert tau -> Q, sort by tau, compute metrics
-    best_params = _convert_tau_to_Q(best_params_tau, n_voigt)
-    best_params = sort_voigt_params(best_params, n_voigt)
-    Z_fit, Z_base, voigt_list = Z_model_components(
-        omega, best_params, n_voigt)
-    metrics = _compute_fit_metrics(zreal, zimag, Z_fit, best_cost, n_params)
-    info(f"Best: cost = {best_cost:.4e},  "
-         f"RMSE = {metrics['rmse']:.6f} Ohm,  R^2 = {metrics['r2']:.6f}")
-    return best_params, Z_fit, Z_base, voigt_list, metrics
+    return _fit_circuit(freq, zreal, zimag, n_voigt, maxiter, popsize,
+                        n_restarts, cancel=cancel)
 
 
 # ============================================================
 # SECTION 8: Auto-scan best number of Voigt elements
 # ============================================================
 
-def auto_scan_voigt(freq, zreal, zimag, n_min=1, n_max=10):
-    """Fit n_min..n_max Voigt elements.  Pick best by BIC."""
-    N = len(freq)
+def _scan_sizes(freq, zreal, zimag, n_min, n_max, cancel, stop_early):
+    """Fit increasing numbers of elements; optionally stop when BIC keeps rising."""
+    n_max = min(n_max, (2 * len(freq) - 3) // 3)
     results = {}
-    banner(f"AUTO-SCAN (BIC): fitting {n_min} to {n_max} Voigt elements",
-           C.HEADER)
-
-    for n in range(n_min, n_max + 1):
+    for n in range(n_min, max(n_min, n_max) + 1):
         params, Z_fit, Z_base, voigt_list, metrics = fit_eis(
-            freq, zreal, zimag, n,
-            maxiter=300, popsize=20, n_restarts=3)
-        k = metrics["n_params"]
-        rss = metrics["ss_res"]
-        bic = N * np.log(rss / N + 1e-30) + k * np.log(N)
-        metrics["bic"] = bic
+            freq, zreal, zimag, n, n_restarts=4, cancel=cancel)
         results[n] = {"params": params, "Z_fit": Z_fit, "Z_base": Z_base,
-                       "voigt_list": voigt_list, "metrics": metrics}
-        print(f"    n={n:2d}  |  BIC = {bic:+.2f}  |  "
-              f"R^2 = {metrics['r2']:.6f}  |  RMSE = {metrics['rmse']:.6f}")
+                      "voigt_list": voigt_list, "metrics": metrics}
+        print(f"    n={n:2d}  |  BIC = {metrics['bic']:+.2f}  |  "
+              f"R^2 = {metrics['r2']:.6f}  |  "
+              f"rel. RMSE = {metrics['rel_rmse_pct']:.3f} %")
+        lowest = min(results, key=lambda k: results[k]["metrics"]["bic"])
+        if stop_early and n - lowest >= 3:
+            info("BIC has not improved for three sizes; stopping the scan.")
+            break
+    return results
 
-    best_n = min(results, key=lambda k: results[k]["metrics"]["bic"])
+
+def auto_scan_voigt(freq, zreal, zimag, n_min=1, n_max=10, cancel=None):
+    """Choose the number of elements by BIC.
+
+    Scores within 2 of the lowest are treated as equal; the smallest of these
+    circuits is returned.
+    """
+    banner(f"AUTO-SCAN (BIC): {n_min} to {n_max} Voigt elements", C.HEADER)
+    results = _scan_sizes(freq, zreal, zimag, n_min, n_max, cancel, True)
+    lowest = min(r["metrics"]["bic"] for r in results.values())
+    best_n = min(n for n, r in results.items()
+                 if r["metrics"]["bic"] <= lowest + 2.0)
     success(f">>> Best model by BIC: {best_n} Voigt elements <<<")
     return best_n, results[best_n], results
 
 
-def auto_best_r2(freq, zreal, zimag, n_min=1, n_max=10):
-    """Fit n_min..n_max Voigt elements.  Pick best by highest R^2."""
-    results = {}
-    banner(f"AUTO (best R^2): fitting {n_min} to {n_max} Voigt elements",
-           C.HEADER)
-
-    for n in range(n_min, n_max + 1):
-        params, Z_fit, Z_base, voigt_list, metrics = fit_eis(
-            freq, zreal, zimag, n,
-            maxiter=400, popsize=25, n_restarts=3)
-        results[n] = {"params": params, "Z_fit": Z_fit, "Z_base": Z_base,
-                       "voigt_list": voigt_list, "metrics": metrics}
-        print(f"    n={n:2d}  |  R^2 = {metrics['r2']:.8f}  |  "
-              f"RMSE = {metrics['rmse']:.6f}")
-
+def auto_best_r2(freq, zreal, zimag, n_min=1, n_max=10, cancel=None):
+    """Choose the highest R^2.  This has no penalty for extra elements."""
+    banner(f"AUTO (best R^2): {n_min} to {n_max} Voigt elements", C.HEADER)
+    results = _scan_sizes(freq, zreal, zimag, n_min, n_max, cancel, False)
     best_n = max(results, key=lambda k: results[k]["metrics"]["r2"])
-    best_r2 = results[best_n]["metrics"]["r2"]
     success(f">>> Best model by R^2: {best_n} Voigt elements "
-            f"(R^2 = {best_r2:.8f}) <<<")
+            f"(R^2 = {results[best_n]['metrics']['r2']:.8f}) <<<")
+    warn("R^2 almost always favors more elements. Compare with the BIC scan.")
     return best_n, results[best_n], results
 
 
@@ -594,9 +687,7 @@ def sort_voigt_params(params, n_voigt):
     for i in range(n_voigt):
         idx = 2 + 3 * i
         R, Q, a = params[idx], params[idx + 1], params[idx + 2]
-        # Correct ZARC time constant: τ = (R·Q)^(1/α)
-        rq = R * Q
-        tau = (rq ** (1.0 / a)) if (rq > 0 and a > 0) else rq
+        tau = branch_tau(R, Q, a)
         voigt_blocks.append((tau, R, Q, a))
     voigt_blocks.sort(key=lambda x: x[0])
     new_params = list(params[:2])
@@ -605,27 +696,42 @@ def sort_voigt_params(params, n_voigt):
     return np.array(new_params)
 
 
-def format_params(params, n_voigt):
-    """Format parameters for display, including characteristic freq.
+def relative_residuals(zreal, zimag, Z_fit):
+    """Real and imaginary residuals in percent of the measured |Z|."""
+    magnitude = np.maximum(np.hypot(zreal, zimag), 1e-15)
+    return (100.0 * (zreal - Z_fit.real) / magnitude,
+            100.0 * (zimag - Z_fit.imag) / magnitude)
 
-    Tau is computed as (R·Q)^(1/α) — the correct
-    ZARC time constant — instead of the incorrect R·Q.
-    """
+
+def branch_tau(R, Q, alpha):
+    """Time constant of an R || CPE branch: (R*Q)^(1/alpha)."""
+    product = R * Q
+    return product ** (1.0 / alpha) if product > 0 and alpha > 0 else 0.0
+
+
+def format_params(params, n_voigt, metrics=None):
+    """Format parameters for display, with standard errors if available."""
+    stderr = (metrics or {}).get("stderr")
+
+    def error(index, fmt):
+        if stderr is None:
+            return ""
+        value = stderr[index]
+        return f" \u00b1 {value:{fmt}}" if np.isfinite(value) else " (at limit)"
+
     lines = [
-        f"  L   = {params[0]:.4e} H",
-        f"  Rs  = {params[1]:.6f} Ohm",
+        f"  L   = {params[0]:.4e}{error(0, '.1e')} H",
+        f"  Rs  = {params[1]:.6g}{error(1, '.2g')} Ohm",
     ]
     for i in range(n_voigt):
         idx = 2 + 3 * i
-        R, Q, a = params[idx], params[idx + 1], params[idx + 2]
-        # Correct ZARC time constant: τ = (R·Q)^(1/α)
-        rq = R * Q
-        tau = (rq ** (1.0 / a)) if (rq > 0 and a > 0) else rq
-        # Characteristic frequency where the arc peaks
+        R, Q, a = params[idx:idx + 3]
+        tau = branch_tau(R, Q, a)
         f_char = 1.0 / (2.0 * np.pi * tau) if tau > 0 else np.inf
         lines.append(
-            f"  R{i+1}  = {R:.6f} Ohm,  Q{i+1} = {Q:.4e},  "
-            f"a{i+1} = {a:.4f}  "
+            f"  R{i+1}  = {R:.6g}{error(idx, '.2g')} Ohm,  "
+            f"Q{i+1} = {Q:.4e}{error(idx + 1, '.1e')},  "
+            f"a{i+1} = {a:.4f}{error(idx + 2, '.1g')}  "
             f"(tau ~ {tau:.4e} s, f_c ~ {eng_str(f_char, 'Hz')})")
     return "\n".join(lines)
 
@@ -634,23 +740,13 @@ def format_params(params, n_voigt):
 # SECTION 10: Kramers-Kronig Validation (Extended Lin-KK)
 # ============================================================
 #
-# Extended Lin-KK method fits the data with a linear model:
+# The data are fitted with a model that always obeys the relations:
 #   Z_KK(w) = R_inf + Sum_{k=1}^{M} R_k / (1 + jw*tau_k) + jw*L
+# with fixed, log-spaced tau_k.  R_inf, R_k and L follow from linear least
+# squares.  Structured residuals point to drift, nonlinearity or artifacts.
+# A small residual alone does not prove that a measurement is valid.
 #
-# where tau_k are FIXED time constants log-spaced across an EXTENDED
-# range (1 decade beyond measurement frequencies on each side).
-# The inductance term L captures high-frequency inductive behavior.
-# Since the model is linear in R_inf, R_k and L, all coefficients
-# are found via ordinary least-squares.
-#
-# Tau-range extension is used to reduce frequency-edge effects.
-#
-# The number of RC elements M is auto-selected by scanning from
-# small M upward until the mean relative residual drops below a
-# threshold, with an overfitting guard (M <= N_data).
-#
-# Inspect residual structure as well as the numerical threshold.
-# A residual test alone does not establish measurement validity.
+# Schoenleber et al., Electrochim. Acta 2014, 131, 20.
 # ============================================================
 
 def _kk_build_matrix(omega, taus):
@@ -659,160 +755,111 @@ def _kk_build_matrix(omega, taus):
 
     Columns: [R_inf, R_1, R_2, ..., R_M, L]
     Rows:    [Zreal(w_1)..Zreal(w_N), Zimag(w_1)..Zimag(w_N)]
-
-    The inductance column captures high-frequency inductive behavior
-    that pure RC elements cannot represent.
     """
     N = len(omega)
     M = len(taus)
     A = np.zeros((2 * N, M + 2))
-
-    # R_inf: contributes +1 to real part, 0 to imaginary
     A[:N, 0] = 1.0
-
-    for k in range(M):
-        wt2 = (omega * taus[k]) ** 2
-        denom = 1.0 + wt2
-        A[:N, k + 1] = 1.0 / denom                       # real
-        A[N:, k + 1] = -omega * taus[k] / denom           # imag
-
-    # Inductance: Z_L = j*omega*L  =>  real = 0, imag = omega*L
+    wt = omega[:, None] * np.asarray(taus)[None, :]
+    A[:N, 1:M + 1] = 1.0 / (1.0 + wt ** 2)
+    A[N:, 1:M + 1] = -wt / (1.0 + wt ** 2)
     A[N:, M + 1] = omega
-
     return A
 
 
 def _kk_fit_single(omega, zreal, zimag, n_rc):
     """
-    Perform a single extended Lin-KK fit with n_rc RC elements.
+    Linear Kramers-Kronig fit with n_rc RC elements.
 
-    Improvements over basic Lin-KK:
-      - Tau range extended by 1 decade each side to eliminate boundary
-        artefacts. This implementation uses its own residual stop rule;
-        see docs/methods.md.
-      - Inductance term included so the linear model can capture the
-        inductive rise at high frequencies without distorting RC residuals.
+    Every row is weighted by 1/|Z|, the same measure the residuals are
+    reported in.  Time constants are log-spaced over the measured range plus
+    one decade on each side.
 
     Returns: coeffs, taus, Z_kk, res_real_pct, res_imag_pct, mean_res_pct
              coeffs = [R_inf, R_1..R_M, L]
     """
     N = len(omega)
-    f = omega / (2.0 * np.pi)
-    tau_min = 1.0 / (2.0 * np.pi * f.max())
-    tau_max = 1.0 / (2.0 * np.pi * f.min())
-
-    # Extend tau range by 1 decade each side to reduce boundary errors
-    tau_min_ext = tau_min / 10.0
-    tau_max_ext = tau_max * 10.0
-    taus = np.logspace(np.log10(tau_min_ext), np.log10(tau_max_ext), n_rc)
-
+    taus = np.logspace(-np.log10(omega.max()) - 1.0,
+                       -np.log10(omega.min()) + 1.0, n_rc)
     A = _kk_build_matrix(omega, taus)
-    b = np.concatenate([zreal, zimag])
+    Z_mag = np.maximum(np.hypot(zreal, zimag), 1e-15)
+    weight = np.concatenate([1.0 / Z_mag, 1.0 / Z_mag])
+    weighted = A * weight[:, None]
+    scale = np.linalg.norm(weighted, axis=0)
+    scale[scale == 0] = 1.0
+    x, _, _, _ = np.linalg.lstsq(
+        weighted / scale, np.concatenate([zreal, zimag]) * weight, rcond=None)
+    x = x / scale
 
-    # Solve with least-squares (no regularization needed for M <= N)
-    x, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
-
-    # Reconstruct KK impedance: R_inf + sum(R_k/(1+jw*tau_k)) + jw*L
-    Z_kk = np.full(N, x[0], dtype=complex)
-    for k in range(n_rc):
-        Z_kk += x[k + 1] / (1.0 + 1j * omega * taus[k])
-    Z_kk += 1j * omega * x[n_rc + 1]   # inductance term
-
-    # Relative residuals (% of |Z| at each frequency)
-    Z_mag = np.sqrt(zreal**2 + zimag**2)
-    Z_mag_safe = np.where(Z_mag > 1e-15, Z_mag, 1e-15)
-    res_real_pct = 100.0 * (zreal - Z_kk.real) / Z_mag_safe
-    res_imag_pct = 100.0 * (zimag - Z_kk.imag) / Z_mag_safe
-
-    mean_res_pct = np.mean(np.sqrt(res_real_pct**2 + res_imag_pct**2))
-
+    fitted = A @ x
+    Z_kk = fitted[:N] + 1j * fitted[N:]
+    res_real_pct = 100.0 * (zreal - Z_kk.real) / Z_mag
+    res_imag_pct = 100.0 * (zimag - Z_kk.imag) / Z_mag
+    mean_res_pct = np.mean(np.hypot(res_real_pct, res_imag_pct))
     return x, taus, Z_kk, res_real_pct, res_imag_pct, mean_res_pct
 
 
-def kramers_kronig_test(freq, zreal, zimag):
+def kramers_kronig_test(freq, zreal, zimag, limit_pct=1.0, cancel=None):
     """
-    Auto-fit Kramers-Kronig test using the Lin-KK method.
+    Linear Kramers-Kronig test with an automatic number of RC elements.
 
-    Scans M (number of RC elements) from 2 upward.  Picks the smallest M
-    where the mean relative residual < 1 %, with an upper bound of
-    M = N_data to avoid overfitting.
+    M runs up to three elements per decade of time constants, enough to follow
+    any smooth spectrum, and to at most two thirds of the N points.  The
+    smallest M within 10 % of the lowest mean residual is used.
 
-    Returns a dict with:
-      n_rc, R_coeffs, taus, Z_kk, res_real_pct, res_imag_pct,
-      mean_res_pct, passed  (True if mean residual < 1 %)
+    Returns a dict with n_rc, R_coeffs, taus, Z_kk, res_real_pct,
+    res_imag_pct, mean_res_pct, max_res_pct, max_res_freq, and passed
+    (True if the mean residual is below limit_pct).
     """
     freq, zreal, zimag = validate_spectrum(freq, zreal, zimag)
     omega = 2.0 * np.pi * freq
     N = len(freq)
-    M_max = N  # upper bound
+    decades = np.log10(freq.max() / freq.min()) + 2.0
+    M_max = max(3, min(int(np.ceil(3 * decades)), 2 * N // 3))
 
     banner("KRAMERS-KRONIG VALIDATION (Lin-KK)", C.HEADER)
-    info(f"Scanning M = 2 .. {M_max} RC elements ...")
+    info(f"Scanning M = 3 .. {M_max} RC elements ...")
 
-    best = None
-    # threshold aligned with pass criterion (1.0%) — stop as soon as KK is satisfied
-    threshold = 1.0
-    PLATEAU_WINDOW = 5
-    PLATEAU_DELTA = 0.05   # stop if improvement < 0.05% over last 5 steps
-    scan_results = []
-    recent_res = []
-
-    for m in range(2, M_max + 1):
-        x, taus, Z_kk, rr, ri, mean_r = _kk_fit_single(
-            omega, zreal, zimag, m)
-        scan_results.append((m, mean_r))
-
-        if best is None or mean_r < best["mean_res_pct"]:
-            best = {
-                "n_rc": m, "R_coeffs": x, "taus": taus, "Z_kk": Z_kk,
-                "res_real_pct": rr, "res_imag_pct": ri,
-                "mean_res_pct": mean_r,
-            }
-
-        # Print progress every few steps
-        if m <= 10 or m % 5 == 0 or m == M_max:
-            print(f"    M={m:3d}  |  mean |res| = {mean_r:.4f} %")
-
-        # Early exit: threshold met
-        if mean_r < threshold and m >= 3:
-            break
-        # Early exit: residual has plateaued and best already passes
-        recent_res.append(mean_r)
-        if len(recent_res) >= PLATEAU_WINDOW:
-            improvement = recent_res[-PLATEAU_WINDOW] - min(recent_res[-PLATEAU_WINDOW:])
-            if best["mean_res_pct"] < threshold and improvement < PLATEAU_DELTA:
-                break
-
-    # Determine pass/fail
-    passed = best["mean_res_pct"] < 1.0
-    best["passed"] = passed
-    status = "PASS" if passed else "FAIL"
-    status_color = C.GREEN if passed else C.RED
-
+    fits = []
+    for m in range(3, M_max + 1):
+        _check_cancel(cancel)
+        fits.append((m,) + _kk_fit_single(omega, zreal, zimag, m))
+    lowest = min(fit[6] for fit in fits)
+    m, x, taus, Z_kk, res_real, res_imag, mean_res = next(
+        fit for fit in fits if fit[6] <= max(1.1 * lowest, 0.01))
+    total = np.hypot(res_real, res_imag)
+    worst = int(np.argmax(total))
+    result = {
+        "n_rc": m, "R_coeffs": x, "taus": taus, "Z_kk": Z_kk,
+        "res_real_pct": res_real, "res_imag_pct": res_imag,
+        "mean_res_pct": mean_res, "max_res_pct": total[worst],
+        "max_res_freq": freq[worst],
+        "limit_pct": limit_pct, "passed": bool(mean_res < limit_pct),
+    }
+    status_color = C.GREEN if result["passed"] else C.RED
     print()
-    print(f"  {status_color}{C.BOLD}KK Result: {status}  "
-          f"(M = {best['n_rc']} RC elements, "
-          f"mean |res| = {best['mean_res_pct']:.4f} %){C.RESET}")
-
-    if passed:
+    print(f"  {status_color}{C.BOLD}KK Result: "
+          f"{'PASS' if result['passed'] else 'FAIL'}  (M = {m} RC elements, "
+          f"mean |res| = {mean_res:.4f} %, largest {total[worst]:.3f} % at "
+          f"{eng_str(freq[worst], 'Hz')}){C.RESET}")
+    if result["passed"]:
         success("KK residual criterion met; inspect residuals and measurement assumptions.")
     else:
         warn("Data may NOT be fully KK-compliant. Check residual plot.")
-
-    return best
+    return result
 
 
 def format_kk_results(kk):
     """Format KK results for text output."""
-    L_kk = kk['R_coeffs'][kk['n_rc'] + 1]
     lines = [
-        f"  KK Method   : Lin-KK (extended tau + inductance)",
+        "  KK Method   : Lin-KK (extended tau + inductance, weighted by 1/|Z|)",
         f"  RC elements : {kk['n_rc']}",
-        f"  R_inf       : {kk['R_coeffs'][0]:.6f} Ohm",
-        f"  L_kk        : {L_kk:.6e} H",
         f"  Mean |res|  : {kk['mean_res_pct']:.4f} %",
-        f"  Status      : {'PASS' if kk['passed'] else 'FAIL'}",
     ]
+    if "max_res_pct" in kk:
+        lines.append(f"  Max |res|   : {kk['max_res_pct']:.4f} % at "
+                     f"{eng_str(kk['max_res_freq'], 'Hz')}")
+    lines.append(f"  Status      : {'PASS' if kk['passed'] else 'FAIL'}")
     return "\n".join(lines)
 
 
@@ -1005,7 +1052,7 @@ def _draw_cpe_plates(ax, x_center, y0, gap_half, plate_h, lw, color):
             '-', lw=lw + 0.8, color=color, solid_capstyle='butt')
 
 
-def _draw_ecm_circuit(ax, n_voigt, params):
+def _draw_ecm_circuit(ax, n_voigt, params, dark=False):
     """Draw the equivalent circuit diagram: L + Rs + N×(R‖CPE).
 
     Draws on the given axes with proper scaling for n_voigt elements.
@@ -1021,7 +1068,10 @@ def _draw_ecm_circuit(ax, n_voigt, params):
     gap = 0.18
     branch_dy = 0.24    # vertical offset for parallel branches
     lw = 1.6
-    clr = '#333333'
+    if dark:
+        clr, blue, red, green = '#c9c9d8', '#7fc4f0', '#f1948a', '#73d99a'
+    else:
+        clr, blue, red, green = '#333333', '#1a5276', '#922B21', '#196F3D'
 
     total_w = (lead + L_w + gap + Rs_w
                + n_voigt * (gap + V_w) + gap + lead)
@@ -1039,9 +1089,9 @@ def _draw_ecm_circuit(ax, n_voigt, params):
     # ---- Inductor L ----
     _draw_inductor_coil(ax, x, wire_y, L_w, 0.065, 4, lw, clr)
     ax.text(x + L_w / 2, wire_y + 0.17, 'L', ha='center', va='bottom',
-            fontsize=10, fontweight='bold', color='#1a5276')
+            fontsize=10, fontweight='bold', color=blue)
     ax.text(x + L_w / 2, wire_y - 0.13, eng_str(params[0], 'H'),
-            ha='center', va='top', fontsize=8, color='#1a5276',
+            ha='center', va='top', fontsize=8, color=blue,
             fontfamily='monospace')
     x += L_w
 
@@ -1052,10 +1102,10 @@ def _draw_ecm_circuit(ax, n_voigt, params):
     # ---- Rs resistor ----
     _draw_zigzag(ax, x, wire_y, Rs_w, 0.055, 5, lw, clr)
     ax.text(x + Rs_w / 2, wire_y + 0.16, 'Rs', ha='center', va='bottom',
-            fontsize=10, fontweight='bold', color='#922B21')
+            fontsize=10, fontweight='bold', color=red)
     ax.text(x + Rs_w / 2, wire_y - 0.13,
             eng_str(params[1], '\u03a9'),
-            ha='center', va='top', fontsize=8, color='#922B21',
+            ha='center', va='top', fontsize=8, color=red,
             fontfamily='monospace')
     x += Rs_w
 
@@ -1087,15 +1137,15 @@ def _draw_ecm_circuit(ax, n_voigt, params):
         ax.plot([jx_start, jx_start + r_margin], [y_top, y_top],
                 '-', lw=lw, color=clr)
         _draw_zigzag(ax, jx_start + r_margin, y_top, r_w, 0.045, 4,
-                     lw, '#1a5276')
+                     lw, blue)
         ax.plot([jx_end - r_margin, jx_end], [y_top, y_top],
                 '-', lw=lw, color=clr)
         ax.text(jx_start + V_w / 2, y_top + 0.24,
                 f'R{i+1}', ha='center', va='bottom',
-                fontsize=9, fontweight='bold', color='#1a5276')
+                fontsize=9, fontweight='bold', color=blue)
         ax.text(jx_start + V_w / 2, y_top + 0.14,
                 eng_str(Ri, '\u03a9'), ha='center', va='bottom',
-                fontsize=7, color='#1a5276', fontfamily='monospace')
+                fontsize=7, color=blue, fontfamily='monospace')
 
         # ---- Bottom branch: CPE ----
         c_wire_l = V_w * 0.35
@@ -1103,15 +1153,15 @@ def _draw_ecm_circuit(ax, n_voigt, params):
         ax.plot([jx_start, jx_start + c_wire_l], [y_bot, y_bot],
                 '-', lw=lw, color=clr)
         _draw_cpe_plates(ax, jx_start + V_w / 2, y_bot,
-                         0.045, 0.065, lw, '#196F3D')
+                         0.045, 0.065, lw, green)
         ax.plot([jx_end - c_wire_r, jx_end], [y_bot, y_bot],
                 '-', lw=lw, color=clr)
         ax.text(jx_start + V_w / 2, y_bot - 0.18,
                 f'CPE{i+1}', ha='center', va='top',
-                fontsize=9, fontweight='bold', color='#196F3D')
+                fontsize=9, fontweight='bold', color=green)
         ax.text(jx_start + V_w / 2, y_bot - 0.28,
                 f'Q={Qi:.1e}  \u03b1={ai:.3f}',
-                ha='center', va='top', fontsize=6.5, color='#196F3D',
+                ha='center', va='top', fontsize=6.5, color=green,
                 fontfamily='monospace')
 
         x = jx_end
@@ -1167,7 +1217,7 @@ def plot_fit_with_components(freq, zreal, zimag, Z_fit, Z_base, voigt_list,
         ['Data points',    f'{len(freq)}'],
         ['Freq. range',    f'{eng_str(freq.min(), "Hz")} \u2013 '
                            f'{eng_str(freq.max(), "Hz")}'],
-        ['RMSE',           f'{metrics["rmse"]:.6f} \u03a9'],
+        ['RMSE',           eng_str(metrics["rmse"], "\u03a9")],
         ['R\u00b2',        f'{metrics["r2"]:.6f}'],
     ]
     if 'bic' in metrics:
@@ -1246,9 +1296,7 @@ def plot_fit_with_components(freq, zreal, zimag, Z_fit, Z_base, voigt_list,
         Ri = params[idx]
         Qi = params[idx + 1]
         ai = params[idx + 2]
-        # Correct ZARC time constant: τ = (R·Q)^(1/α)
-        rq_i = Ri * Qi
-        tau_i = (rq_i ** (1.0 / ai)) if (rq_i > 0 and ai > 0) else rq_i
+        tau_i = branch_tau(Ri, Qi, ai)
         Zv_fine = Z_voigt(omega_fine, Ri, Qi, ai)
         arc_data.append((Ri, Qi, ai, tau_i, Zv_fine))
 
@@ -1282,7 +1330,7 @@ def plot_fit_with_components(freq, zreal, zimag, Z_fit, Z_base, voigt_list,
             ax1.fill_between(xm, 0, ym, color=colors[i], alpha=0.10,
                              zorder=1)
         ax1.plot(xm, ym, "--", lw=1.5, color=colors[i],
-                 label=f"RC{i+1} (R={Ri:.4f}, a={ai:.3f})",
+                 label=f"R{i+1} = {eng_str(Ri, 'Ohm')}, a = {ai:.3f}",
                  zorder=3, alpha=0.85)
 
     # Frequency annotations on Nyquist
@@ -1305,8 +1353,8 @@ def plot_fit_with_components(freq, zreal, zimag, Z_fit, Z_base, voigt_list,
     ax1.set_ylim(y_meas.min() - y_pad, y_meas.max() + y_pad)
 
     # Parameter text box
-    txt = format_params(params, n_voigt)
-    txt += f"\n\n  RMSE = {metrics['rmse']:.6f} Ohm"
+    txt = format_params(params, n_voigt, metrics)
+    txt += f"\n\n  RMSE = {metrics['rmse']:.4e} Ohm"
     txt += f"\n  R^2  = {metrics['r2']:.6f}"
     if "bic" in metrics:
         txt += f"\n  BIC  = {metrics['bic']:.2f}"
@@ -1356,20 +1404,18 @@ def plot_fit_with_components(freq, zreal, zimag, Z_fit, Z_base, voigt_list,
     apply_eng_format(ax2, "y")
 
     # ---- 3) Circuit-model residuals ----
-    res_real = zreal - Z_fit.real
-    res_imag = zimag - Z_fit.imag
+    res_real, res_imag = relative_residuals(zreal, zimag, Z_fit)
     ax3.semilogx(freq, res_real, "o-", ms=3, color="steelblue",
-                 label="Zreal res.")
+                 label="Zreal res. %")
     ax3.semilogx(freq, res_imag, "s-", ms=3, color="tomato",
-                 label="Zimag res.")
+                 label="Zimag res. %")
     ax3.axhline(0, color="black", lw=0.8, ls="--")
     ax3.set_xlabel("Frequency (Hz)", fontsize=11)
-    ax3.set_ylabel("Residual (Ohm)", fontsize=11)
+    ax3.set_ylabel("Relative Residual (%)", fontsize=11)
     ax3.set_title("Circuit Fit Residuals", fontsize=11, fontweight="bold")
     ax3.legend(fontsize=8, loc="upper right", framealpha=0.8)
     ax3.grid(True, alpha=0.3, ls="--")
     apply_eng_format(ax3, "x")
-    apply_eng_format(ax3, "y")
 
     # ---- 4) KK residuals (%) ----
     if has_kk:
@@ -1384,7 +1430,8 @@ def plot_fit_with_components(freq, zreal, zimag, Z_fit, Z_base, voigt_list,
         status_clr = "green" if kk_result["passed"] else "red"
         ax4.text(0.98, 0.98,
                  f"KK: {status_txt}\nM={kk_result['n_rc']}\n"
-                 f"mean |res|={kk_result['mean_res_pct']:.3f}%",
+                 f"mean |res|={kk_result['mean_res_pct']:.3f}%\n"
+                 f"max |res|={kk_result['max_res_pct']:.3f}%",
                  transform=ax4.transAxes, fontsize=7,
                  ha="right", va="top",
                  color=status_clr, fontweight="bold",
@@ -1421,10 +1468,12 @@ def export_csv(filepath, freq, zreal, zimag, Z_fit, params, n_voigt,
         w = csv.writer(f)
         w.writerow([f"# EIS Fitter {__version__} - Fit Results"])
         w.writerow([f"# Model: L + Rs + {n_voigt}x(R||CPE)"])
-        w.writerow(["# " + line.strip()
-                     for line in format_params(params, n_voigt).split("\n")])
-        w.writerow([f"# RMSE = {metrics['rmse']:.6f} Ohm"])
+        for line in format_params(params, n_voigt, metrics).split("\n"):
+            w.writerow(["# " + line.strip().replace("\u00b1", "+/-")])
+        w.writerow([f"# RMSE = {metrics['rmse']:.6e} Ohm"])
         w.writerow([f"# R^2  = {metrics['r2']:.6f}"])
+        for message in metrics.get("warnings", []):
+            w.writerow([f"# Note: {message}"])
         if "bic" in metrics:
             w.writerow([f"# BIC  = {metrics['bic']:.2f}"])
         if kk_result:
@@ -1475,11 +1524,18 @@ def save_results_txt(filepath, chosen_file, freq, params, n_voigt,
         f.write(f"Freq range : {eng_str(freq.min(), 'Hz')} - "
                 f"{eng_str(freq.max(), 'Hz')}\n\n")
         f.write("PARAMETERS (sorted by time constant):\n")
-        f.write(format_params(params, n_voigt) + "\n\n")
-        f.write(f"RMSE = {metrics['rmse']:.6f} Ohm\n")
+        f.write(format_params(params, n_voigt, metrics) + "\n\n")
+        f.write(f"RMSE = {metrics['rmse']:.6e} Ohm\n")
+        if "rel_rmse_pct" in metrics:
+            f.write(f"Relative RMSE = {metrics['rel_rmse_pct']:.3f} % of |Z|\n")
         f.write(f"R^2  = {metrics['r2']:.6f}\n")
         if "bic" in metrics:
             f.write(f"BIC  = {metrics['bic']:.2f}\n")
+        if "stderr" in metrics:
+            f.write("\nErrors are standard errors for this circuit; they do not "
+                    "include model error.\n")
+        for message in metrics.get("warnings", []):
+            f.write(f"Note: {message}\n")
         if kk_result:
             f.write("\n" + "-" * 40 + "\n")
             f.write("KRAMERS-KRONIG VALIDATION:\n")
@@ -1501,8 +1557,8 @@ def log_fit_action(log_path, chosen_file, method_label, params, n_voigt,
         f.write(f"File   : {display_path(chosen_file, '.')}\n")
         f.write(f"Method : {method_label}\n")
         f.write(f"Model  : L + Rs + {n_voigt}x(R||CPE)\n")
-        f.write(format_params(params, n_voigt) + "\n")
-        f.write(f"  RMSE = {metrics['rmse']:.6f} Ohm\n")
+        f.write(format_params(params, n_voigt, metrics) + "\n")
+        f.write(f"  RMSE = {metrics['rmse']:.6e} Ohm\n")
         f.write(f"  R^2  = {metrics['r2']:.6f}\n")
         if "bic" in metrics:
             f.write(f"  BIC  = {metrics['bic']:.2f}\n")
@@ -1520,7 +1576,7 @@ def log_kk_standalone(log_path, chosen_file, kk_result, freq):
         f.write("-" * 70 + "\n")
         f.write(f"[{now}]\n")
         f.write(f"File   : {display_path(chosen_file, '.')}\n")
-        f.write(f"Method : Kramers-Kronig validation (Lin-KK, extended)\n")
+        f.write("Method : Kramers-Kronig validation (Lin-KK, extended)\n")
         f.write(f"Freq   : {eng_str(freq.min(), 'Hz')} - "
                 f"{eng_str(freq.max(), 'Hz')}  ({len(freq)} pts)\n")
         f.write(format_kk_results(kk_result) + "\n")
@@ -1532,545 +1588,286 @@ def log_kk_standalone(log_path, chosen_file, kk_result, freq):
 # SECTION 15.5: DRT Analysis (Distribution of Relaxation Times)
 # ============================================================
 #
-# Implements DRT deconvolution following the methodology of:
-#   Wang et al., "DRTtools: Freely Accessible Distribution of
-#   Relaxation Times Analysis for Electrochemical Impedance
-#   Spectroscopy", ACS Electrochem. 2025, 1, 2680-2689.
+#   Z(f) = R_inf + j*omega*L + integral gamma(log10 tau)
+#          / (1 + j*2*pi*f*tau) d(log10 tau)
 #
-# The DRT represents the total impedance as:
-#   Z(f) = R_inf + j*omega*L_0 + integral gamma(log tau) /
-#          (1 + j*2*pi*f*tau) d(log tau)
+# gamma is a sum of overlapping Gaussian basis functions.  Their
+# coefficients are found with Tikhonov regularization and, by default,
+# are not allowed to be negative.  Definitions follow DRTtools:
+#   - width of a basis function: FWHM = grid spacing / FWHM coefficient
+#   - lambda by GCV, modified GCV (mGCV), or the L-curve
 #
-# where gamma(log tau) is the distribution function whose peaks
-# may indicate relaxation features and their time
-# constants.  The integral equation is discretised with Gaussian
-# radial basis functions (RBFs) and solved via Tikhonov
-# regularisation with an optional non-negativity constraint.
-#
-# Regularisation parameter selection:
-#   - Custom (user-specified lambda)
-#   - GCV  (generalised cross-validation)
-#   - mGCV (modified GCV, recommended)
-#   - LC   (L-curve)
+# Wan et al., Electrochim. Acta 2015, 184, 483.
+# Maradesa et al., J. Electrochem. Soc. 2023, 170, 030502.
 # ============================================================
 
-from scipy.optimize import minimize_scalar
-from scipy.optimize import nnls as _scipy_nnls
-from scipy.linalg import cho_factor, cho_solve
+LOG_LAMBDA_RANGE = (-7.0, 2.0)
 
 
-def _gaussian_rbf(x, mu, epsilon):
-    """Gaussian radial basis function centred at mu."""
-    return np.exp(-(epsilon * (x - mu)) ** 2)
+def _rbf_epsilon(delta, fwhm_coeff):
+    """Shape factor of a Gaussian with FWHM = delta / fwhm_coeff."""
+    return 2.0 * np.sqrt(np.log(2.0)) * fwhm_coeff / delta
 
 
 def _build_drt_A_matrix(omega, log_tau_grid, epsilon):
     """
-    Build the discretisation matrix A for the DRT integral.
-
-    For each frequency index n and basis-function index m:
-      A_re[n, m] = integral phi_m(log tau) / (1 + (omega_n*tau)^2) d(log tau)
-      A_im[n, m] = integral phi_m(log tau) * (-omega_n*tau)
-                    / (1 + (omega_n*tau)^2) d(log tau)
-
-    The integrals are evaluated by trapezoidal quadrature on a fine
-    log-tau grid that extends one grid-spacing beyond each side.
+    Integrals of every basis function with the real and imaginary kernel:
+      A_re[n, m] = integral phi_m / (1 + (omega_n*tau)^2) d(log10 tau)
+      A_im[n, m] = integral phi_m * (-omega_n*tau) / (1 + (omega_n*tau)^2)
+    evaluated with the trapezoidal rule on a fine grid.
     """
-    n_tau = len(log_tau_grid)
-    N = len(omega)
-    delta = log_tau_grid[1] - log_tau_grid[0] if n_tau > 1 else 1.0
-
-    # Fine quadrature grid (5x density, +/- 3 delta padding)
-    pad = 3.0 * delta
-    n_quad = max(5 * n_tau, 200)
-    lt_fine = np.linspace(log_tau_grid[0] - pad,
-                          log_tau_grid[-1] + pad, n_quad)
-    tau_fine = 10.0 ** lt_fine  # shape (n_quad,)
-
-    # Pre-compute RBF values: shape (n_tau, n_quad)
-    phi_all = np.exp(-(epsilon * (lt_fine[None, :] -
-                                   log_tau_grid[:, None])) ** 2)
-
-    # Pre-compute kernel values for every (freq, quad_point)
-    # wt[n, q] = omega[n] * tau_fine[q]
-    wt = omega[:, None] * tau_fine[None, :]          # (N, n_quad)
-    denom = 1.0 + wt ** 2                            # (N, n_quad)
-    kernel_re = 1.0 / denom                          # (N, n_quad)
-    kernel_im = -wt / denom                          # (N, n_quad)
-
-    # Integrate:  A[n,m] = trapz( phi_m * kernel_n , lt_fine )
-    # Use matrix multiplication after element-wise weighting.
-    d_lt = np.diff(lt_fine)
-    # Trapezoidal weights
-    trap_w = np.zeros(n_quad)
-    trap_w[0] = d_lt[0] / 2.0
-    trap_w[-1] = d_lt[-1] / 2.0
-    trap_w[1:-1] = (d_lt[:-1] + d_lt[1:]) / 2.0
-
-    # phi_w[m, q] = phi_all[m, q] * trap_w[q]
-    phi_w = phi_all * trap_w[None, :]  # (n_tau, n_quad)
-
-    # A_re[n, m] = sum_q  kernel_re[n,q] * phi_w[m,q]
-    A_re = kernel_re @ phi_w.T   # (N, n_tau)
-    A_im = kernel_im @ phi_w.T   # (N, n_tau)
-
-    return A_re, A_im
+    delta = log_tau_grid[1] - log_tau_grid[0]
+    # Beyond 4/epsilon a Gaussian has dropped to 1e-7 of its height.
+    pad = 4.0 / epsilon
+    step = min(delta / 4.0, 1.0 / (4.0 * epsilon))
+    span = log_tau_grid[-1] - log_tau_grid[0] + 2.0 * pad
+    fine = np.linspace(log_tau_grid[0] - pad, log_tau_grid[-1] + pad,
+                       int(np.ceil(span / step)) + 1)
+    weights = np.full(len(fine), fine[1] - fine[0])
+    weights[[0, -1]] /= 2.0
+    phi = np.exp(-(epsilon * (fine[None, :] - log_tau_grid[:, None])) ** 2)
+    phi_w = (phi * weights).T
+    wt = omega[:, None] * 10.0 ** fine[None, :]
+    return (1.0 / (1.0 + wt ** 2)) @ phi_w, (-wt / (1.0 + wt ** 2)) @ phi_w
 
 
 def _build_L_matrix(n, order=2):
-    """Build finite-difference differentiation matrix of given order.
-
-    Vectorized construction using np.eye with diagonal offsets.
-    """
-    if order == 1:
-        L = -np.eye(n - 1, n) + np.eye(n - 1, n, k=1)
-    elif order == 2:
-        L = (np.eye(n - 2, n) - 2.0 * np.eye(n - 2, n, k=1)
-             + np.eye(n - 2, n, k=2))
-    else:
-        L = np.eye(n)
-    return L
+    """Finite-difference matrix of the given order."""
+    if order not in (1, 2):
+        raise ValueError("Derivative order must be 1 or 2.")
+    return np.diff(np.eye(n), n=order, axis=0)
 
 
 def _solve_tikhonov(A, b, L, lam, non_negative=True):
     """
-    Solve the Tikhonov-regularised problem:
-        x_opt = argmin || A x - b ||^2  + lam * || L x ||^2
-    with optional non-negativity constraint on x.
+    Minimize ||A x - b||^2 + lam * ||L x||^2, with x >= 0 if requested.
 
-    When non_negative is True, uses CVXPY if available, otherwise
-    falls back to iterative clipping (simple projected gradient).
+    Both problems are solved as one stacked least-squares system, which avoids
+    squaring the condition number of A.
     """
-    ATA = A.T @ A
-    LTL = L.T @ L
-    ATb = A.T @ b
-    H = ATA + lam * LTL
-
-    if not non_negative:
-        # Unconstrained closed-form solution
-        return np.linalg.solve(H, ATb)
-
-    # --- Non-negative solve ---
-    # Try CVXPY for a proper QP solution
-    try:
-        n = A.shape[1]
-        x = cp.Variable(n)
-        objective = cp.Minimize(
-            cp.sum_squares(A @ x - b) + lam * cp.sum_squares(L @ x)
-        )
-        constraints = [x >= 0]
-        prob = cp.Problem(objective, constraints)
-        prob.solve(solver=cp.OSQP, warm_start=True, verbose=False,
-                   max_iter=10000, eps_abs=1e-8, eps_rel=1e-8)
-        if x.value is not None:
-            return np.array(x.value).flatten()
-    except Exception:
-        pass
-
-    # Fallback: solve unconstrained then clip + iterate
-    x = np.linalg.solve(H, ATb)
-    for _ in range(50):
-        x = np.maximum(x, 0.0)
-        # Re-solve with active-set heuristic: fix zeros, solve rest
-        active = x > 0
-        if active.sum() == 0:
-            return np.zeros(len(x))
-        A_a = A[:, active]
-        L_a = L[:, active]
-        H_a = A_a.T @ A_a + lam * L_a.T @ L_a
-        g_a = A_a.T @ b
-        x_a = np.linalg.solve(H_a, g_a)
-        x_new = np.zeros_like(x)
-        x_new[active] = x_a
-        if np.allclose(np.maximum(x_new, 0), np.maximum(x, 0),
-                       atol=1e-10):
-            break
-        x = np.maximum(x_new, 0.0)
-    return np.maximum(x, 0.0)
+    stacked = np.vstack([A, np.sqrt(lam) * L])
+    target = np.concatenate([b, np.zeros(L.shape[0])])
+    scale = np.linalg.norm(stacked, axis=0)
+    scale[scale == 0] = 1.0
+    if non_negative:
+        try:
+            x, _ = nnls(stacked / scale, target, maxiter=30 * stacked.shape[1])
+        except RuntimeError:
+            x = lsq_linear(stacked / scale, target, bounds=(0, np.inf)).x
+    else:
+        x = np.linalg.lstsq(stacked / scale, target, rcond=None)[0]
+    return x / scale
 
 
-def _compute_gcv(A, b, L, lam):
-    """Compute GCV score for a given lambda.
+def _hat_trace_and_rss(A, b, L, lam):
+    """Trace of the smoothing matrix and residual sum of squares."""
+    stacked = np.vstack([A, np.sqrt(lam) * L])
+    q, _ = np.linalg.qr(stacked)
+    q_data = q[:A.shape[0]]
+    residual = b - q_data @ (q_data.T @ b)
+    return np.sum(q_data ** 2), np.sum(residual ** 2)
 
-    Uses Cholesky decomposition instead of full matrix inverse for
-    ~2× speedup and better numerical stability.
-    """
+
+def _compute_gcv(A, b, L, lam, rho=1.0):
+    """GCV score; rho > 1 gives the modified GCV, which penalizes roughness more."""
     n = A.shape[0]
-    H = A.T @ A + lam * L.T @ L
-    try:
-        cf = cho_factor(H)
-    except (np.linalg.LinAlgError, ValueError):
+    trace, rss = _hat_trace_and_rss(A, b, L, lam)
+    remaining = n - rho * trace
+    if remaining <= 0:
         return np.inf
-    x = cho_solve(cf, A.T @ b)
-    # trace(Hat) = trace(A @ H_inv @ A.T) = sum(A * (H_inv @ A.T).T)
-    V = cho_solve(cf, A.T)       # H \ A.T, shape (n_total, n_data)
-    Hat_trace = np.sum(A * V.T)  # trace without forming full Hat matrix
-    residual = b - A @ x
-    rss = np.sum(residual ** 2)
-    trace_I_minus_H = n - Hat_trace
-    if trace_I_minus_H <= 0:
-        return np.inf
-    return (rss / n) / (trace_I_minus_H / n) ** 2
-
-
-def _compute_mgcv(A, b, L, lam):
-    """Modified GCV (mGCV) — adds a stabilisation factor.
-
-    Uses Cholesky decomposition instead of full matrix inverse.
-    """
-    n = A.shape[0]
-    H = A.T @ A + lam * L.T @ L
-    try:
-        cf = cho_factor(H)
-    except (np.linalg.LinAlgError, ValueError):
-        return np.inf
-    x = cho_solve(cf, A.T @ b)
-    V = cho_solve(cf, A.T)
-    Hat_trace = np.sum(A * V.T)
-    residual = b - A @ x
-    rss = np.sum(residual ** 2)
-    trace_I_minus_H = n - Hat_trace
-    if trace_I_minus_H <= 0:
-        return np.inf
-    # Modification factor rho (typically 2.0 gives good results)
-    rho = 2.0
-    return (rss / n) / ((trace_I_minus_H + rho * (n - trace_I_minus_H)) / n) ** 2
+    return (rss / n) / (remaining / n) ** 2
 
 
 def _select_lambda_gcv(A, b, L, method="mGCV"):
-    """Auto-select lambda by minimising GCV or mGCV score.
+    """Minimize the GCV or mGCV score over lambda."""
+    rho = 1.0
+    if method == "mGCV":
+        rho = 1.3 if A.shape[0] < 50 else 2.0
+    lo, hi = LOG_LAMBDA_RANGE
 
-    The search is bounded to [1e-7, 1e3] to avoid extremely small
-    lambda values that lead to overfitting with edge artefacts.
-    Extended upper bound (1e3) allows heavy regularization for noisy data.
-    A coarse grid scan is performed first to find a good initial
-    bracket, followed by bounded scalar minimisation.
-    """
-    score_fn = _compute_mgcv if method == "mGCV" else _compute_gcv
+    def score(log_lam):
+        return _compute_gcv(A, b, L, 10.0 ** log_lam, rho)
 
-    # Coarse grid scan to find a robust starting bracket
-    log_lams = np.linspace(-7, 3, 60)
-    scores = [score_fn(A, b, L, 10.0 ** ll) for ll in log_lams]
-    scores = np.array(scores)
-    valid = np.isfinite(scores)
-    if valid.sum() < 3:
-        warn("GCV/mGCV scan failed — using default lambda = 1e-3")
+    grid = np.linspace(lo, hi, 37)
+    scores = np.array([score(value) for value in grid])
+    if not np.isfinite(scores).any():
+        warn(f"{method} found no valid lambda; using 1e-3.")
         return 1e-3
-    best_coarse_idx = np.argmin(scores[valid])
-    best_coarse_ll = log_lams[valid][best_coarse_idx]
-
-    # Refine around the best coarse value
-    lo = max(-7, best_coarse_ll - 1.5)
-    hi = min(3, best_coarse_ll + 1.5)
-
-    def objective(log_lam):
-        return score_fn(A, b, L, 10.0 ** log_lam)
-
-    result = minimize_scalar(objective, bounds=(lo, hi), method="bounded",
-                             options={"xatol": 1e-3, "maxiter": 200})
-    lam = 10.0 ** result.x
-
-    # Safety floor: lambda below 1e-6 almost always overfits EIS data
-    if lam < 1e-6:
-        warn(f"  {method} selected lambda = {lam:.2e} (very small). "
-             f"Clamping to 1e-5 to prevent overfitting.")
-        lam = 1e-5
-    return lam
+    best = int(np.argmin(scores))
+    step = grid[1] - grid[0]
+    refined = minimize_scalar(
+        score, method="bounded", options={"xatol": 1e-2},
+        bounds=(max(lo, grid[best] - step), min(hi, grid[best] + step)))
+    log_lam = refined.x if refined.fun <= scores[best] else grid[best]
+    if best in (0, len(grid) - 1):
+        warn(f"{method} stopped at the edge of the lambda range. "
+             "Compare with a custom lambda.")
+    return 10.0 ** log_lam
 
 
-def _select_lambda_lcurve(A, b, L, n_points=80):
-    """Select lambda using the L-curve method (maximum curvature)."""
-    log_lams = np.linspace(-8, 2, n_points)
-    rho_vals = []
-    eta_vals = []
-
+def _select_lambda_lcurve(A, b, L, n_points=60):
+    """Corner of the L-curve: largest positive curvature."""
+    log_lams = np.linspace(*LOG_LAMBDA_RANGE, n_points)
+    rho_vals, eta_vals = [], []
     for log_lam in log_lams:
-        lam = 10.0 ** log_lam
-        H = A.T @ A + lam * L.T @ L
-        try:
-            x = np.linalg.solve(H, A.T @ b)
-        except np.linalg.LinAlgError:
-            rho_vals.append(np.inf)
-            eta_vals.append(np.inf)
-            continue
-        residual = b - A @ x
-        rho_vals.append(np.log10(np.linalg.norm(residual) + 1e-30))
+        x = _solve_tikhonov(A, b, L, 10.0 ** log_lam, non_negative=False)
+        rho_vals.append(np.log10(np.linalg.norm(b - A @ x) + 1e-30))
         eta_vals.append(np.log10(np.linalg.norm(L @ x) + 1e-30))
-
-    rho_vals = np.array(rho_vals)
-    eta_vals = np.array(eta_vals)
-
-    # Compute curvature using finite differences
-    valid = np.isfinite(rho_vals) & np.isfinite(eta_vals)
-    if valid.sum() < 5:
-        return 1e-3  # fallback
-    rho_v = rho_vals[valid]
-    eta_v = eta_vals[valid]
-    ll_v = log_lams[valid]
-
-    # First and second derivatives via central differences
-    dr = np.gradient(rho_v)
-    de = np.gradient(eta_v)
-    d2r = np.gradient(dr)
-    d2e = np.gradient(de)
-
-    # Curvature of the parametric curve (rho, eta)
-    kappa = np.abs(dr * d2e - de * d2r) / (dr ** 2 + de ** 2) ** 1.5
-    idx_max = np.argmax(kappa[2:-2]) + 2  # avoid edge effects
-    return 10.0 ** ll_v[idx_max]
+    dr, de = np.gradient(rho_vals), np.gradient(eta_vals)
+    curvature = ((dr * np.gradient(de) - de * np.gradient(dr))
+                 / np.maximum(dr ** 2 + de ** 2, 1e-30) ** 1.5)
+    return 10.0 ** log_lams[int(np.argmax(curvature[2:-2])) + 2]
 
 
 def compute_drt(freq, zreal, zimag,
                 lambda_reg=1e-3, lambda_method="custom",
                 rbf_type="gaussian", fwhm_coeff=0.5,
                 reg_order=2, data_use="combined",
-                inductance_mode="without",
+                inductance_mode="auto",
                 non_negative=True):
     """
-    Compute DRT using Tikhonov regularisation with Gaussian RBF
-    discretisation, following DRTtools methodology.
+    Distribution of relaxation times with Tikhonov regularization.
 
     Parameters
     ----------
-    freq : 1-D array
-        Measurement frequencies (Hz), must be positive.
-    zreal, zimag : 1-D arrays
-        Real and imaginary parts of impedance (Ohm).
+    freq, zreal, zimag : 1-D arrays
+        Frequency (Hz) and impedance (Ohm), Zimag negative if capacitive.
     lambda_reg : float
-        Regularisation parameter (used when lambda_method='custom').
+        Regularization parameter for lambda_method='custom'.
     lambda_method : str
-        'custom', 'GCV', 'mGCV', or 'LC'.
-    rbf_type : str
-        Currently only 'gaussian' is implemented.
+        'custom', 'GCV', 'mGCV', or 'LC' (L-curve).
     fwhm_coeff : float
-        FWHM coefficient controlling RBF width (default 0.5).
+        Width of the basis functions: FWHM = grid spacing / fwhm_coeff.
+        Values above 1 leave gaps between the basis functions.
     reg_order : int
-        Differentiation order (1 or 2) for the regularisation matrix.
+        Order (1 or 2) of the penalized difference.
     data_use : str
-        'combined' (default), 'real', or 'imaginary'.
+        'combined', 'real', or 'imaginary'.
     inductance_mode : str
-        'without' or 'with' (include inductance term).
+        'with' or 'without' a series inductance, or 'auto': with it only if
+        the data contain clearly inductive points (phase above +3 degrees).
+        A term that the data do not need makes R_inf less certain.
     non_negative : bool
-        Enforce gamma >= 0.
+        Keep the distribution, R_inf and L at or above zero.
 
     Returns
     -------
-    dict with keys:
-        gamma, log_tau, tau, R_inf, L_ind, R_pol,
-        Z_fit, rmse, r2, lambda_used, and settings.
+    dict with the distribution gamma (Ohm per decade of tau) on log_tau / tau,
+    the basis coefficients, R_inf, L_ind, R_pol (integral of gamma), Z_fit,
+    rmse, r2, lambda_used, and the settings.
     """
     freq, zreal, zimag = validate_spectrum(freq, zreal, zimag)
+    if rbf_type != "gaussian":
+        raise ValueError("Only the 'gaussian' basis is available.")
+    if not 0.05 <= fwhm_coeff <= 2.0:
+        raise ValueError("fwhm_coeff must be between 0.05 and 2.")
+    if data_use not in ("combined", "real", "imaginary"):
+        raise ValueError(f"Unknown data_use: {data_use}")
+    if lambda_method not in ("custom", "GCV", "mGCV", "LC"):
+        raise ValueError(f"Unknown lambda_method: {lambda_method}")
+    if inductance_mode not in ("auto", "with", "without"):
+        raise ValueError(f"Unknown inductance_mode: {inductance_mode}")
+    if inductance_mode == "auto":
+        # 5 % of |Z| is a phase of about +3 degrees, clear of ordinary noise.
+        inductive = zimag > 0.05 * np.hypot(zreal, zimag)
+        inductance_mode = "with" if inductive.any() else "without"
     omega = 2.0 * np.pi * freq
     N = len(freq)
 
-    # ---- Build log-tau grid ----
-    tau_min = 1.0 / (2.0 * np.pi * freq.max())
-    tau_max = 1.0 / (2.0 * np.pi * freq.min())
-    log_tau_min = np.log10(tau_min) - 1.0   # extend 1 decade
-    log_tau_max = np.log10(tau_max) + 1.0
     n_tau = max(2 * N, 80)
-    log_tau_grid = np.linspace(log_tau_min, log_tau_max, n_tau)
-    tau_grid = 10.0 ** log_tau_grid
-    delta = log_tau_grid[1] - log_tau_grid[0]
+    log_tau = np.linspace(-np.log10(omega.max()) - 1.0,
+                          -np.log10(omega.min()) + 1.0, n_tau)
+    delta = log_tau[1] - log_tau[0]
+    epsilon = _rbf_epsilon(delta, fwhm_coeff)
+    A_re, A_im = _build_drt_A_matrix(omega, log_tau, epsilon)
 
-    # ---- Shape parameter for Gaussian RBF ----
-    # FWHM = fwhm_coeff * delta  =>  epsilon = 2*sqrt(ln2) / FWHM
-    fwhm = fwhm_coeff * delta
-    epsilon = 2.0 * np.sqrt(np.log(2.0)) / fwhm
+    # Extra columns: series resistance (real part) and inductance (imaginary).
+    use_real = data_use in ("combined", "real")
+    use_imag = data_use in ("combined", "imaginary")
+    has_R = use_real
+    has_L = inductance_mode == "with" and use_imag
+    parts, targets = [], []
+    zeros, ones = np.zeros((N, 1)), np.ones((N, 1))
+    if use_real:
+        parts.append(np.hstack([A_re] + [ones] * has_R + [zeros] * has_L))
+        targets.append(zreal)
+    if use_imag:
+        parts.append(np.hstack([A_im] + [zeros] * has_R
+                               + [omega[:, None]] * has_L))
+        targets.append(zimag)
+    A = np.vstack(parts)
+    b = np.concatenate(targets)
+    L_matrix = np.zeros((n_tau - reg_order, A.shape[1]))
+    L_matrix[:, :n_tau] = _build_L_matrix(n_tau, reg_order)
 
-    info(f"DRT grid: {n_tau} points, log(tau) = "
-         f"[{log_tau_min:.2f}, {log_tau_max:.2f}], "
-         f"epsilon = {epsilon:.2f}")
-
-    # ---- Build discretisation matrices ----
-    A_re, A_im = _build_drt_A_matrix(omega, log_tau_grid, epsilon)
-
-    # ---- Assemble full system ----
-    include_L = (inductance_mode == "with")
-    n_extra = 0  # count of extra columns (R_inf, L)
-
-    if data_use == "combined":
-        # Stacked: [Re; Im]
-        n_rows = 2 * N
-        A_drt = np.vstack([A_re, A_im])  # (2N, n_tau)
-
-        # R_inf column: contributes 1 to real, 0 to imag
-        col_Rinf = np.zeros(n_rows)
-        col_Rinf[:N] = 1.0
-        n_extra += 1
-
-        if include_L:
-            # L column: contributes omega to imaginary part
-            col_L = np.zeros(n_rows)
-            col_L[N:] = omega
-            n_extra += 1
-
-        b = np.concatenate([zreal, zimag])
-
-    elif data_use == "real":
-        n_rows = N
-        A_drt = A_re.copy()
-        col_Rinf = np.ones(N)
-        n_extra += 1
-        if include_L:
-            # Inductance has no effect on real part — ignore silently
-            include_L = False
-        b = zreal.copy()
-
-    elif data_use == "imaginary":
-        n_rows = N
-        A_drt = A_im.copy()
-        col_Rinf = None  # R_inf not identifiable from imag alone
-
-        if include_L:
-            col_L = omega.copy()
-            n_extra += 1
-        b = zimag.copy()
-
-    else:
-        raise ValueError(f"Unknown data_use: {data_use}")
-
-    # Augmented matrix: [A_drt | col_Rinf | col_L]
-    cols_extra = []
-    if col_Rinf is not None:
-        cols_extra.append(col_Rinf)
-    if include_L:
-        cols_extra.append(col_L)
-
-    if cols_extra:
-        A_full = np.hstack([A_drt] + [c[:, None] for c in cols_extra])
-    else:
-        A_full = A_drt
-
-    n_total = n_tau + n_extra
-
-    # ---- Build regularisation matrix (penalise only DRT part) ----
-    L_drt = _build_L_matrix(n_tau, order=reg_order)
-    L_full = np.zeros((L_drt.shape[0], n_total))
-    L_full[:, :n_tau] = L_drt
-
-    # ---- Select lambda ----
     if lambda_method == "custom":
-        lam = lambda_reg
-    elif lambda_method in ("GCV", "mGCV"):
-        info(f"Selecting lambda by {lambda_method} ...")
-        lam = _select_lambda_gcv(A_full, b, L_full, method=lambda_method)
-        info(f"  -> lambda = {lam:.4e}")
+        if not lambda_reg > 0:
+            raise ValueError("lambda must be positive.")
+        lam = float(lambda_reg)
     elif lambda_method == "LC":
-        info("Selecting lambda by L-curve ...")
-        lam = _select_lambda_lcurve(A_full, b, L_full)
-        info(f"  -> lambda = {lam:.4e}")
+        lam = _select_lambda_lcurve(A, b, L_matrix)
     else:
-        warn(f"Unknown lambda method '{lambda_method}', using custom.")
-        lam = lambda_reg
+        lam = _select_lambda_gcv(A, b, L_matrix, lambda_method)
 
-    # ---- Solve ----
-    # For non-negativity, we only constrain the DRT coefficients
-    # (not R_inf or L).  Strategy: solve augmented system, then
-    # project gamma >= 0 via the _solve_tikhonov helper which
-    # constrains all variables.  We allow R_inf and L to be free
-    # by using a two-step approach.
+    # One joint problem: distribution, series resistance and inductance.
+    x = _solve_tikhonov(A, b, L_matrix, lam, non_negative)
+    coefficients = x[:n_tau]
+    R_inf = float(x[n_tau]) if has_R else 0.0
+    L_ind = float(x[-1]) if has_L else 0.0
 
-    if non_negative and n_extra > 0:
-        # Two-step: first get unconstrained R_inf/L estimate,
-        # then solve for gamma with non-negativity.
-        x_unc = np.linalg.solve(
-            A_full.T @ A_full + lam * L_full.T @ L_full,
-            A_full.T @ b)
-        R_inf_est = x_unc[n_tau] if col_Rinf is not None else 0.0
-        L_ind_est = x_unc[-1] if include_L else 0.0
+    basis = np.exp(-(epsilon * (log_tau[:, None] - log_tau[None, :])) ** 2)
+    gamma = basis @ coefficients
+    R_pol = float(np.sum(coefficients) * np.sqrt(np.pi) / epsilon)
 
-        # Subtract R_inf and L contributions from b
-        b_reduced = b.copy()
-        if col_Rinf is not None:
-            b_reduced -= col_Rinf * R_inf_est
-        if include_L:
-            b_reduced -= cols_extra[-1] * L_ind_est
-
-        # Solve for gamma only, with non-negativity
-        L_gamma = _build_L_matrix(n_tau, order=reg_order)
-        gamma = _solve_tikhonov(A_drt, b_reduced, L_gamma, lam,
-                                non_negative=True)
-
-        # Refine R_inf and L with fixed gamma
-        residual_after_gamma = b - A_drt @ gamma
-        if n_extra > 0:
-            A_extra = np.column_stack(cols_extra)
-            extra_coeffs, _, _, _ = np.linalg.lstsq(
-                A_extra, residual_after_gamma, rcond=None)
-            idx_e = 0
-            if col_Rinf is not None:
-                R_inf_est = extra_coeffs[idx_e]
-                idx_e += 1
-            if include_L:
-                L_ind_est = extra_coeffs[idx_e]
-
-        R_inf = R_inf_est
-        L_ind = L_ind_est
-
-    elif non_negative and n_extra == 0:
-        L_gamma = _build_L_matrix(n_tau, order=reg_order)
-        gamma = _solve_tikhonov(A_drt, b, L_gamma, lam,
-                                non_negative=True)
-        R_inf = 0.0
-        L_ind = 0.0
-
-    else:
-        # Unconstrained solve
-        x_opt = np.linalg.solve(
-            A_full.T @ A_full + lam * L_full.T @ L_full,
-            A_full.T @ b)
-        gamma = x_opt[:n_tau]
-        idx_e = n_tau
-        R_inf = x_opt[idx_e] if col_Rinf is not None else 0.0
-        if col_Rinf is not None:
-            idx_e += 1
-        L_ind = x_opt[idx_e] if include_L else 0.0
-
-    # ---- Compute fitted impedance ----
-    Z_fit_re = A_re @ gamma
-    Z_fit_im = A_im @ gamma
-    if col_Rinf is not None:
-        Z_fit_re += R_inf
-    if include_L:
-        Z_fit_im += omega * L_ind
-    Z_fit = Z_fit_re + 1j * Z_fit_im
-
-    # ---- Polarisation resistance ----
-    from scipy.integrate import trapezoid
-    R_pol = trapezoid(gamma, log_tau_grid)
-
-    # ---- Fit quality ----
-    ss_res = np.sum((zreal - Z_fit.real) ** 2 + (zimag - Z_fit.imag) ** 2)
-    ss_tot = np.sum((zreal - zreal.mean()) ** 2 +
-                    (zimag - zimag.mean()) ** 2)
-    rmse = np.sqrt(ss_res / N)
-    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
+    Z_fit = (A_re @ coefficients + R_inf
+             + 1j * (A_im @ coefficients + omega * L_ind))
+    # Imaginary data cannot fix the series resistance: compare that part only.
+    squared = ((zreal - Z_fit.real) ** 2 * use_real
+               + (zimag - Z_fit.imag) ** 2 * use_imag)
+    total = (np.sum((zreal - zreal.mean()) ** 2) * use_real
+             + np.sum((zimag - zimag.mean()) ** 2) * use_imag)
+    rmse = np.sqrt(np.sum(squared) / N)
+    r2 = 1.0 - np.sum(squared) / total if total > 0 else 0.0
 
     result = {
-        "gamma":       gamma,
-        "log_tau":     log_tau_grid,
-        "tau":         tau_grid,
-        "R_inf":       R_inf,
-        "L_ind":       L_ind,
-        "R_pol":       R_pol,
-        "Z_fit":       Z_fit,
-        "rmse":        rmse,
-        "r2":          r2,
-        "lambda_used": lam,
-        "lambda_method": lambda_method,
-        "reg_order":   reg_order,
-        "data_use":    data_use,
-        "rbf_type":    rbf_type,
-        "fwhm_coeff":  fwhm_coeff,
-        "inductance":  inductance_mode,
-        "non_negative": non_negative,
+        "gamma": gamma, "coefficients": coefficients,
+        "log_tau": log_tau, "tau": 10.0 ** log_tau,
+        "tau_range": (1.0 / omega.max(), 1.0 / omega.min()),
+        "R_inf": R_inf, "L_ind": L_ind, "R_pol": R_pol,
+        "Z_fit": Z_fit, "rmse": rmse, "r2": r2,
+        "lambda_used": lam, "lambda_method": lambda_method,
+        "reg_order": reg_order, "data_use": data_use,
+        "rbf_type": rbf_type, "fwhm_coeff": fwhm_coeff,
+        "inductance": inductance_mode, "non_negative": non_negative,
     }
-
-    success(f"DRT computed: R_inf = {R_inf:.6f} Ohm, "
-            f"R_pol = {R_pol:.6f} Ohm, lambda = {lam:.4e}")
-    info(f"  RMSE = {rmse:.6f} Ohm,  R^2 = {r2:.6f}")
+    success(f"DRT computed: R_inf = {R_inf:.4e} Ohm, "
+            f"R_pol = {R_pol:.4e} Ohm, lambda = {lam:.2e}")
+    info(f"  RMSE = {rmse:.4e} Ohm,  R^2 = {r2:.6f}")
     return result
+
+
+def find_drt_peaks(drt_result):
+    """Peaks of the distribution, each with the resistance under it.
+
+    The resistance is the integral of gamma between the neighboring minima.
+    Returns a list of dicts with index, tau, freq, gamma, resistance, and
+    measured (False if the peak lies outside the measured frequencies).
+    """
+    gamma, log_tau = drt_result["gamma"], drt_result["log_tau"]
+    tau_lo, tau_hi = drt_result["tau_range"]
+    if not gamma.max() > 0:
+        return []
+    found, _ = find_peaks(gamma, height=0.02 * gamma.max(), distance=3,
+                          prominence=0.01 * gamma.max())
+    edges = [0]
+    edges += [a + int(np.argmin(gamma[a:b + 1])) for a, b in zip(found, found[1:])]
+    edges.append(len(gamma) - 1)
+    return [{"index": int(p), "tau": 10.0 ** log_tau[p],
+             "freq": 1.0 / (2.0 * np.pi * 10.0 ** log_tau[p]),
+             "gamma": gamma[p],
+             "measured": bool(tau_lo <= 10.0 ** log_tau[p] <= tau_hi),
+             "resistance": float(trapezoid(gamma[lo:hi + 1], log_tau[lo:hi + 1]))}
+            for p, lo, hi in zip(found, edges, edges[1:])]
 
 
 def _prompt_drt_parameters():
@@ -2079,10 +1876,10 @@ def _prompt_drt_parameters():
 
     # 1) Regularisation parameter selection method
     print(f"\n  {C.BOLD}Regularisation parameter selection:{C.RESET}")
-    print(f"    [1] Custom lambda (manual)")
-    print(f"    [2] GCV  (generalised cross-validation)")
-    print(f"    [3] mGCV (modified GCV, recommended)")
-    print(f"    [4] LC   (L-curve)")
+    print("    [1] Custom lambda (manual)")
+    print("    [2] GCV  (generalised cross-validation)")
+    print("    [3] mGCV (modified GCV, recommended)")
+    print("    [4] LC   (L-curve)")
     lam_choice = input(f"  {C.BOLD}  Choice [3]: {C.RESET}").strip()
     lam_methods = {"1": "custom", "2": "GCV", "3": "mGCV", "4": "LC"}
     lambda_method = lam_methods.get(lam_choice, "mGCV")
@@ -2098,26 +1895,27 @@ def _prompt_drt_parameters():
 
     # 2) Regularisation derivative order
     print(f"\n  {C.BOLD}Regularisation derivative order:{C.RESET}")
-    print(f"    [1] 1st order")
-    print(f"    [2] 2nd order (recommended)")
+    print("    [1] 1st order")
+    print("    [2] 2nd order (recommended)")
     ord_choice = input(f"  {C.BOLD}  Choice [2]: {C.RESET}").strip()
     reg_order = 1 if ord_choice == "1" else 2
 
     # 3) Data use
     print(f"\n  {C.BOLD}Data use:{C.RESET}")
-    print(f"    [1] Combined Re-Im (recommended)")
-    print(f"    [2] Real part only")
-    print(f"    [3] Imaginary part only")
+    print("    [1] Combined Re-Im (recommended)")
+    print("    [2] Real part only")
+    print("    [3] Imaginary part only")
     du_choice = input(f"  {C.BOLD}  Choice [1]: {C.RESET}").strip()
     data_uses = {"1": "combined", "2": "real", "3": "imaginary"}
     data_use = data_uses.get(du_choice, "combined")
 
     # 4) Inductance
     print(f"\n  {C.BOLD}Inductance handling:{C.RESET}")
-    print(f"    [1] Fitting without inductance")
-    print(f"    [2] Fitting with inductance (recommended)")
-    ind_choice = input(f"  {C.BOLD}  Choice [2]: {C.RESET}").strip()
-    inductance_mode = "without" if ind_choice == "1" else "with"
+    print("    [1] Automatic: only if the data contain inductive points")
+    print("    [2] With inductance")
+    print("    [3] Without inductance")
+    ind_choice = input(f"  {C.BOLD}  Choice [1]: {C.RESET}").strip()
+    inductance_mode = {"2": "with", "3": "without"}.get(ind_choice, "auto")
 
     # 5) FWHM coefficient
     fwhm_coeff = 0.5
@@ -2126,14 +1924,14 @@ def _prompt_drt_parameters():
                     f"{C.RESET}").strip()
         if val:
             fwhm_coeff = float(val)
-            fwhm_coeff = max(0.1, min(2.0, fwhm_coeff))
+            fwhm_coeff = max(0.05, min(1.0, fwhm_coeff))
     except ValueError:
         fwhm_coeff = 0.5
 
     # 6) Non-negativity
     print(f"\n  {C.BOLD}Non-negativity constraint on gamma:{C.RESET}")
-    print(f"    [1] Yes (recommended)")
-    print(f"    [2] No")
+    print("    [1] Yes (recommended)")
+    print("    [2] No")
     nn_choice = input(f"  {C.BOLD}  Choice [1]: {C.RESET}").strip()
     non_negative = nn_choice != "2"
 
@@ -2179,10 +1977,6 @@ def plot_drt_results(freq, zreal, zimag, drt_result, sign_conv,
     rmse = drt_result["rmse"]
     r2 = drt_result["r2"]
 
-    omega = 2.0 * np.pi * freq
-    tau_grid = 10.0 ** log_tau
-    f_tau = 1.0 / (2.0 * np.pi * tau_grid)  # corresponding freq
-
     # ---- Adaptive figure size ----
     fig_w = 19
     fig_h = 11.5
@@ -2211,7 +2005,6 @@ def plot_drt_results(freq, zreal, zimag, drt_result, sign_conv,
     reg_order = drt_result.get("reg_order", 2)
     data_use = drt_result.get("data_use", "combined")
     inductance = drt_result.get("inductance", "N/A")
-    rbf_type = drt_result.get("rbf_type", "gaussian")
     fwhm_coeff = drt_result.get("fwhm_coeff", 0.5)
     non_neg = drt_result.get("non_negative", True)
     L_ind = drt_result.get("L_ind", 0.0)
@@ -2231,10 +2024,10 @@ def plot_drt_results(freq, zreal, zimag, drt_result, sign_conv,
         ['Inductance',        inductance],
         ['FWHM coeff.',       f'{fwhm_coeff}'],
         ['Non-negativity',    'Yes' if non_neg else 'No'],
-        ['R\u221e',           f'{R_inf:.6f} \u03a9'],
-        ['R_pol',             f'{R_pol:.6f} \u03a9'],
-        ['L_ind',             f'{L_ind:.4e} H'],
-        ['RMSE',              f'{rmse:.6f} \u03a9'],
+        ['R\u221e',           eng_str(R_inf, "\u03a9")],
+        ['R_pol',             eng_str(R_pol, "\u03a9")],
+        ['L_ind',             eng_str(L_ind, "H")],
+        ['RMSE',              eng_str(rmse, "\u03a9")],
         ['R\u00b2',           f'{r2:.6f}'],
     ]
 
@@ -2272,8 +2065,13 @@ def plot_drt_results(freq, zreal, zimag, drt_result, sign_conv,
     ax1.plot(log_tau, gamma, "-", lw=2, color="navy",
              label=r"$\gamma(\log\tau)$")
     ax1.set_xlabel(r"$\log_{10}(\tau\,/\,\mathrm{s})$", fontsize=12)
-    ax1.set_ylabel(r"$\gamma\;(\Omega)$", fontsize=12)
-    ax1.set_title("DRT Spectrum", fontsize=12, fontweight="bold")
+    ax1.set_ylabel(r"$\gamma\;(\Omega$ per decade of $\tau)$", fontsize=12)
+    # Gray: time constants outside the measured frequencies
+    tau_lo, tau_hi = np.log10(drt_result["tau_range"])
+    for edges in ((log_tau[0], tau_lo), (tau_hi, log_tau[-1])):
+        ax1.axvspan(*edges, color="gray", alpha=0.15, lw=0, zorder=0)
+    ax1.set_title("DRT Spectrum (gray: outside the measured range)",
+                  fontsize=11, fontweight="bold")
     ax1.set_xlim(log_tau[0], log_tau[-1])
     ax1.set_ylim(bottom=0, top=gamma.max() * 1.35 if gamma.max() > 0 else 1)
     ax1.grid(True, alpha=0.3, ls="--")
@@ -2289,37 +2087,30 @@ def plot_drt_results(freq, zreal, zimag, drt_result, sign_conv,
                              fontsize=7)
     ax1_top.set_xlabel("Frequency", fontsize=9, color="gray")
 
-    # Mark peaks
-    from scipy.signal import find_peaks as _find_peaks
-    peak_indices, peak_props = _find_peaks(
-        gamma, height=0.05 * gamma.max(), distance=5, prominence=0.02 * gamma.max())
-    peak_colors_drt = plt.cm.tab10(np.linspace(0, 0.9,
-                                                max(len(peak_indices), 1)))
-    for ip, pi in enumerate(peak_indices):
-        f_peak = 1.0 / (2.0 * np.pi * tau_grid[pi])
+    # Mark peaks with the resistance under each of them
+    peaks = find_drt_peaks(drt_result)
+    peak_colors_drt = plt.cm.tab10(np.linspace(0, 0.9, max(len(peaks), 1)))
+    for color, peak in zip(peak_colors_drt, peaks):
+        if not peak["measured"]:
+            continue
         ax1.annotate(
-            f"f={eng_str(f_peak, 'Hz')}\n"
-            f"\u03c4={tau_grid[pi]:.2e} s\n"
-            f"\u03b3={gamma[pi]:.4f} \u03a9",
-            (log_tau[pi], gamma[pi]),
-            fontsize=7, fontweight="bold",
-            color=peak_colors_drt[ip],
-            textcoords="offset points",
-            xytext=(0, 12),
-            ha="center",
-            arrowprops=dict(arrowstyle="->",
-                            color=peak_colors_drt[ip],
-                            lw=1.2),
+            f"R={eng_str(peak['resistance'], 'Ohm')}\n"
+            f"\u03c4={eng_str(peak['tau'], 's')}\n"
+            f"f={eng_str(peak['freq'], 'Hz')}",
+            (np.log10(peak["tau"]), peak["gamma"]),
+            fontsize=7, fontweight="bold", color=color,
+            textcoords="offset points", xytext=(0, 12), ha="center",
+            arrowprops=dict(arrowstyle="->", color=color, lw=1.2),
             bbox=dict(boxstyle="round,pad=0.2",
                       facecolor="white", alpha=0.8))
 
     # Info box
-    info_txt = (f"R\u221e = {R_inf:.4f} \u03a9\n"
-                f"R_pol = {R_pol:.4f} \u03a9\n"
+    info_txt = (f"R\u221e = {eng_str(R_inf, 'Ohm')}\n"
+                f"R_pol = {eng_str(R_pol, 'Ohm')}\n"
                 f"\u03bb = {lam:.2e}\n"
                 f"RMSE = {rmse:.4e}\n"
                 f"R\u00b2 = {r2:.6f}\n"
-                f"Peaks: {len(peak_indices)}")
+                f"Peaks: {len(peaks)}")
     ax1.text(0.98, 0.98, info_txt, transform=ax1.transAxes,
              fontsize=7, ha="right", va="top",
              fontfamily="monospace",
@@ -2385,12 +2176,7 @@ def plot_drt_results(freq, zreal, zimag, drt_result, sign_conv,
     apply_eng_format(ax3, "y")
 
     # ---- 4) Residuals ----
-    res_real = zreal - Z_fit.real
-    res_imag = zimag - Z_fit.imag
-    Z_mag = np.sqrt(zreal ** 2 + zimag ** 2)
-    Z_mag_safe = np.where(Z_mag > 1e-15, Z_mag, 1e-15)
-    res_real_pct = 100.0 * res_real / Z_mag_safe
-    res_imag_pct = 100.0 * res_imag / Z_mag_safe
+    res_real_pct, res_imag_pct = relative_residuals(zreal, zimag, Z_fit)
 
     ax4.semilogx(freq, res_real_pct, "o-", ms=3, color="steelblue",
                  label="Z' residual %")
@@ -2439,7 +2225,7 @@ def export_drt_csv(filepath, freq, zreal, zimag, drt_result):
 
         # Part 1: DRT spectrum
         w.writerow(["# --- DRT Spectrum ---"])
-        w.writerow(["log_tau", "tau_s", "gamma_Ohm", "f_Hz"])
+        w.writerow(["log_tau", "tau_s", "gamma_Ohm_per_decade", "f_Hz"])
         for i in range(len(gamma)):
             f_i = 1.0 / (2.0 * np.pi * tau[i])
             w.writerow([f"{log_tau[i]:.6e}", f"{tau[i]:.6e}",
@@ -2463,11 +2249,7 @@ def export_drt_csv(filepath, freq, zreal, zimag, drt_result):
 
 def save_drt_results_txt(filepath, chosen_file, freq, drt_result):
     """Save DRT results summary to text file."""
-    from scipy.signal import find_peaks as _find_peaks
-
-    gamma = drt_result["gamma"]
-    log_tau = drt_result["log_tau"]
-    tau = drt_result["tau"]
+    peaks = find_drt_peaks(drt_result)
 
     with open(filepath, "w", encoding="utf-8") as f:
         f.write("=" * 60 + "\n")
@@ -2489,23 +2271,19 @@ def save_drt_results_txt(filepath, chosen_file, freq, drt_result):
         f.write(f"  Non-negativity   : {drt_result['non_negative']}\n\n")
 
         f.write("RESULTS:\n")
-        f.write(f"  R_inf            : {drt_result['R_inf']:.6f} Ohm\n")
-        f.write(f"  R_pol            : {drt_result['R_pol']:.6f} Ohm\n")
+        f.write(f"  R_inf            : {drt_result['R_inf']:.6e} Ohm\n")
+        f.write(f"  R_pol            : {drt_result['R_pol']:.6e} Ohm\n")
         f.write(f"  L_ind            : {drt_result['L_ind']:.6e} H\n")
-        f.write(f"  RMSE             : {drt_result['rmse']:.6f} Ohm\n")
+        f.write(f"  RMSE             : {drt_result['rmse']:.6e} Ohm\n")
         f.write(f"  R^2              : {drt_result['r2']:.6f}\n\n")
 
-        # Peak analysis
-        peak_idx, _ = _find_peaks(
-            gamma, height=0.05 * gamma.max(), distance=5,
-            prominence=0.02 * gamma.max())
-        f.write(f"IDENTIFIED PEAKS ({len(peak_idx)}):\n")
-        for ip, pi in enumerate(peak_idx):
-            f_peak = 1.0 / (2.0 * np.pi * tau[pi])
-            f.write(f"  Peak {ip + 1}: "
-                    f"tau = {tau[pi]:.4e} s, "
-                    f"f = {eng_str(f_peak, 'Hz')}, "
-                    f"gamma = {gamma[pi]:.6f} Ohm\n")
+        f.write(f"IDENTIFIED PEAKS ({len(peaks)}):\n")
+        for number, peak in enumerate(peaks, start=1):
+            f.write(f"  Peak {number}: tau = {peak['tau']:.4e} s, "
+                    f"f = {eng_str(peak['freq'], 'Hz')}, "
+                    f"R = {peak['resistance']:.4e} Ohm, "
+                    f"gamma = {peak['gamma']:.4e} Ohm/decade"
+                    f"{'' if peak['measured'] else '  [outside measured range]'}\n")
         f.write("\n" + "=" * 60 + "\n")
     success(f"DRT results saved to: {filepath}")
 
@@ -2517,12 +2295,12 @@ def log_drt_action(log_path, chosen_file, freq, drt_result):
         f.write("-" * 70 + "\n")
         f.write(f"[{now}]\n")
         f.write(f"File   : {display_path(chosen_file, '.')}\n")
-        f.write(f"Method : DRT Analysis (Tikhonov + Gaussian RBF)\n")
+        f.write("Method : DRT Analysis (Tikhonov + Gaussian RBF)\n")
         f.write(f"Freq   : {eng_str(freq.min(), 'Hz')} - "
                 f"{eng_str(freq.max(), 'Hz')}  ({len(freq)} pts)\n")
         f.write(f"  Lambda     = {drt_result['lambda_used']:.4e}\n")
-        f.write(f"  R_inf      = {drt_result['R_inf']:.6f} Ohm\n")
-        f.write(f"  R_pol      = {drt_result['R_pol']:.6f} Ohm\n")
+        f.write(f"  R_inf      = {drt_result['R_inf']:.6e} Ohm\n")
+        f.write(f"  R_pol      = {drt_result['R_pol']:.6e} Ohm\n")
         f.write(f"  RMSE       = {drt_result['rmse']:.6f} Ohm\n")
         f.write(f"  R^2        = {drt_result['r2']:.6f}\n")
         f.write("\n")
@@ -2896,181 +2674,25 @@ def select_bode_phase_peaks(freq, zreal, zimag, sign_conv):
     return peaks
 
 
-def manual_fit_eis(freq, zreal, zimag, peaks, n_voigt,
-                   maxiter=400, popsize=25, n_restarts=5):
+def manual_fit_eis(freq, zreal, zimag, peaks, n_voigt=None,
+                   maxiter=400, popsize=25, n_restarts=5, cancel=None):
     """
-    Fit EIS data using user-selected semi-circle peaks as initial guesses.
+    Fit with one element per selected peak.
 
-    Strategy:
-      1. Derive R_i, tau_i, alpha_i estimates from each clicked peak.
-      2. Build tight bounds around those estimates.
-      3. Run Differential Evolution in that narrowed search space
-         (converges fast because the basin is already identified).
-      4. Polish with L-BFGS-B.
+    Each time constant may move by 1.5 decades around the selected peak
+    frequency.  Resistances and exponents are found by the fit.
 
-    Returns: params, Z_fit, Z_base, voigt_list, metrics
-             (same format as fit_eis)
+    Returns: params, Z_fit, Z_base, voigt_list, metrics (as fit_eis)
     """
     freq, zreal, zimag = validate_spectrum(freq, zreal, zimag)
-    omega = 2.0 * np.pi * freq
-    Rs_est = np.min(np.abs(zreal))
+    if not peaks:
+        raise ValueError("Select at least one peak.")
+    for i, peak in enumerate(peaks, start=1):
+        info(f"  Peak {i}: f_char ~ {eng_str(peak['freq'], 'Hz')}")
+    guesses = [1.0 / (2.0 * np.pi * peak["freq"]) for peak in peaks]
+    return _fit_circuit(freq, zreal, zimag, len(peaks), maxiter, popsize,
+                        n_restarts, guesses=guesses, cancel=cancel)
 
-    # ---- Derive initial guesses from peaks ----
-    R_guesses = []
-    tau_guesses = []
-    for p in peaks:
-        # Use an ideal-RC peak height as a heuristic starting estimate.
-        # Overlapping arcs and CPE depression can bias this estimate.
-        R_est = 2.0 * p["zimag_abs"]
-        R_est = max(R_est, 1e-6)  # safety floor
-        tau_est = 1.0 / (2.0 * np.pi * p["freq"])
-        R_guesses.append(R_est)
-        tau_guesses.append(tau_est)
-
-    info(f"Manual fitting with {n_voigt} Voigt element(s) "
-         f"from {len(peaks)} peak(s) ...")
-    for i, p in enumerate(peaks):
-        info(f"  Peak {i+1}: f_char ~ {eng_str(p['freq'], 'Hz')}, "
-             f"R_est ~ {eng_str(R_guesses[i], 'Ohm')}, "
-             f"tau_est ~ {eng_str(tau_guesses[i], 's')}")
-
-    # ---- Build TIGHT bounds around estimates ----
-    # L and Rs get reasonable ranges
-    R_total = np.ptp(zreal)
-    if R_total <= 0:
-        R_total = 1.0
-
-    bounds = [
-        (0, 1e-3),                                         # L
-        (max(Rs_est * 0.3, 0), max(Rs_est * 2.0, 0.01)),  # Rs
-    ]
-    for i in range(n_voigt):
-        R_lo = R_guesses[i] * 0.05
-        R_hi = R_guesses[i] * 10.0
-        R_hi = max(R_hi, R_total * 2.0)  # don't clip too aggressively
-
-        tau_lo = tau_guesses[i] * 0.001
-        tau_hi = tau_guesses[i] * 1000.0
-        # Clamp to physically sensible range
-        tau_lo = max(tau_lo, 1e-12)
-        tau_hi = min(tau_hi, 1e6)
-
-        bounds.append((max(R_lo, 1e-8), R_hi))     # R_i
-        bounds.append((tau_lo, tau_hi))             # tau_i
-        bounds.append((0.7, 1.0))                   # alpha_i
-
-    n_params = 2 + 3 * n_voigt
-
-    # ---- Build initial guess vector (for seeding DE population) ----
-    x0 = [1e-7, Rs_est]  # L, Rs
-    for i in range(n_voigt):
-        x0.extend([R_guesses[i], tau_guesses[i], 0.85])
-    x0 = np.array(x0)
-
-    # Clip x0 to bounds
-    for j in range(len(x0)):
-        x0[j] = np.clip(x0[j], bounds[j][0], bounds[j][1])
-
-    info(f"Narrow-range DE + polish ({n_restarts} restarts, "
-         f"{n_params} params) ...")
-
-    best_params_tau = None
-    best_cost = np.inf
-
-    for restart in range(n_restarts):
-        seed = 42 + restart * 13
-        rng = np.random.RandomState(seed)  # one RNG per restart
-
-        # Create a custom init population seeded around x0
-        # DE population: each member is a perturbation of x0
-        n_pop = popsize * n_params
-        init_pop = np.zeros((n_pop, n_params))
-        for member in range(n_pop):
-            for j in range(n_params):
-                lo, hi = bounds[j]
-                if member == 0:
-                    # First member is exactly x0
-                    init_pop[member, j] = x0[j]
-                else:
-                    # Random perturbation in log-space for R and tau,
-                    # linear for alpha and small params
-                    if j >= 2 and (j - 2) % 3 in (0, 1):
-                        # R or tau: perturb in log-space
-                        log_val = np.log10(max(x0[j], 1e-15))
-                        log_lo = np.log10(max(lo, 1e-15))
-                        log_hi = np.log10(max(hi, 1e-15))
-                        log_pert = log_val + rng.uniform(-0.5, 0.5)
-                        log_pert = np.clip(log_pert, log_lo, log_hi)
-                        init_pop[member, j] = 10**log_pert
-                    else:
-                        # Linear perturbation
-                        pert = x0[j] + rng.uniform(-1, 1) * (hi - lo) * 0.15
-                        init_pop[member, j] = np.clip(pert, lo, hi)
-
-        try:
-            result = differential_evolution(
-                objective_tau, bounds,
-                args=(omega, zreal, zimag, n_voigt, "none"),
-                maxiter=maxiter, popsize=popsize, tol=1e-8,
-                seed=seed, disp=False, init=init_pop,
-                workers=-1, updating="deferred",
-            )
-        except Exception:
-            result = differential_evolution(
-                objective_tau, bounds,
-                args=(omega, zreal, zimag, n_voigt, "none"),
-                maxiter=maxiter, popsize=popsize, tol=1e-8,
-                seed=seed, disp=False, init=init_pop,
-                workers=1,
-            )
-
-        # Polish with L-BFGS-B (soft penalty for smooth gradients)
-        result2 = minimize(
-            objective_tau, result.x,
-            args=(omega, zreal, zimag, n_voigt, "soft"),
-            method="L-BFGS-B", bounds=bounds,
-        )
-
-        # Also polish with no penalty
-        result3 = minimize(
-            objective_tau, result.x,
-            args=(omega, zreal, zimag, n_voigt, "none"),
-            method="L-BFGS-B", bounds=bounds,
-        )
-
-        # Also try starting polish directly from x0
-        result4 = minimize(
-            objective_tau, x0,
-            args=(omega, zreal, zimag, n_voigt, "none"),
-            method="L-BFGS-B", bounds=bounds,
-        )
-
-        candidates = [
-            (result.fun, result.x),
-            (result2.fun, result2.x),
-            (result3.fun, result3.x),
-            (result4.fun, result4.x),
-        ]
-        cost, params = min(candidates, key=lambda c: c[0])
-
-        is_new_best = cost < best_cost
-        if is_new_best:
-            best_cost = cost
-            best_params_tau = params.copy()
-
-        print(f"    restart {restart + 1}/{n_restarts} [manual]: "
-              f"cost = {cost:.4e}"
-              + (" *best*" if is_new_best else ""))
-
-    # Convert tau -> Q, sort by tau, compute metrics (using shared helpers)
-    best_params = _convert_tau_to_Q(best_params_tau, n_voigt)
-    best_params = sort_voigt_params(best_params, n_voigt)
-    Z_fit, Z_base, voigt_list = Z_model_components(
-        omega, best_params, n_voigt)
-    metrics = _compute_fit_metrics(zreal, zimag, Z_fit, best_cost, n_params)
-    info(f"Manual fit best: cost = {best_cost:.4e},  "
-         f"RMSE = {metrics['rmse']:.6f} Ohm,  R^2 = {metrics['r2']:.6f}")
-    return best_params, Z_fit, Z_base, voigt_list, metrics
 
 
 def print_fit_menu():
@@ -3095,18 +2717,16 @@ def print_fit_menu():
     print(f"{C.CYAN}{'-' * 60}{C.RESET}")
 
 
-def main(data_dir=".", output_dir="EIS_Fit_Results"):
+def main(data_dir=".", output_dir="EIS_Fit_Results", keep_inductive=False):
     banner(f"EIS Fitter {__version__}", C.CYAN)
     print(f"  {C.DIM}Model: L + Rs + N x (R || CPE)  "
           f"[overlapping arcs supported]{C.RESET}")
-    print(f"  {C.DIM}KK validation + multi-restart DE "
-          f"+ engineering notation{C.RESET}")
+    print(f"  {C.DIM}Kramers-Kronig check, standard errors, "
+          f"relaxation times{C.RESET}")
 
     # Shared output directory & log file
     os.makedirs(output_dir, exist_ok=True)
     log_path = os.path.join(output_dir, "fit_log.txt")
-
-    fit_count = 0        # global counter so file names never collide
 
     # ================================================================
     # OUTER LOOP: file selection  (restart here when user picks [F])
@@ -3128,9 +2748,11 @@ def main(data_dir=".", output_dir="EIS_Fit_Results"):
 
         # 4) Filter out inductive region
         freq_f, zreal_f, zimag_f, sign_conv = filter_capacitive_region(
-            freq, zreal, zimag)
+            freq, zreal, zimag, keep_inductive=keep_inductive)
 
         base_name = os.path.splitext(os.path.basename(chosen_file))[0]
+        # Continue after earlier exports so that no result is overwritten.
+        fit_count = next_result_index(output_dir, base_name) - 1
 
         # 5) Interactive frequency range selection
         info("Select your frequency range of interest on the "
@@ -3335,13 +2957,9 @@ def main(data_dir=".", output_dir="EIS_Fit_Results"):
                         "inductance_mode"],
                     non_negative=drt_settings["non_negative"],
                 )
-                # Store lambda_method in result for logging
-                drt_result["lambda_method"] = \
-                    drt_settings["lambda_method"]
-
                 # Log DRT
                 log_drt_action(log_path, chosen_file,
-                               freq_sel, drt_result)
+                               freq_drt, drt_result)
 
                 # Plot DRT results
                 fit_count += 1
@@ -3394,9 +3012,9 @@ def main(data_dir=".", output_dir="EIS_Fit_Results"):
             banner(
                 f"FITTED PARAMETERS  ({n_voigt} Voigt, sorted by tau)",
                 C.GREEN)
-            print(format_params(params, n_voigt))
-            print(f"\n  {C.BOLD}RMSE = {metrics['rmse']:.6f} "
-                  f"Ohm{C.RESET}")
+            print(format_params(params, n_voigt, metrics))
+            print(f"\n  {C.BOLD}RMSE = {metrics['rmse']:.4e} Ohm "
+                  f"({metrics['rel_rmse_pct']:.3f} % of |Z|){C.RESET}")
             print(f"  {C.BOLD}R^2  = {metrics['r2']:.6f}{C.RESET}")
             if "bic" in metrics:
                 print(f"  {C.BOLD}BIC  = {metrics['bic']:.2f}"
